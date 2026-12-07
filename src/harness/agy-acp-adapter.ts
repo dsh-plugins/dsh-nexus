@@ -646,9 +646,18 @@ class AgyAcpSession implements HarnessSession {
               }),
             },
           ]);
-          const picked = answers['acp-permission']?.[0];
+          const pickedRaw = answers['acp-permission']?.[0];
+          const matchedOpt = pickedRaw
+            ? optionsRaw.find((o) => {
+                const rec = asRecord(o);
+                return rec.optionId === pickedRaw || rec.name === pickedRaw;
+              })
+            : undefined;
+          const resolvedOptionId = matchedOpt
+            ? (typeof asRecord(matchedOpt).optionId === 'string' ? (asRecord(matchedOpt).optionId as string) : undefined)
+            : pickedRaw;
           this.rpc?.replyResult(id, {
-            outcome: picked ? { outcome: 'selected', optionId: picked } : { outcome: 'cancelled' },
+            outcome: resolvedOptionId ? { outcome: 'selected', optionId: resolvedOptionId } : { outcome: 'cancelled' },
           });
           return;
         }

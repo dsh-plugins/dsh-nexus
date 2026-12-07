@@ -242,7 +242,15 @@ class ClaudeHarnessSession implements HarnessSession {
       ...(resumeOpts.resume ? { resume: resumeOpts.resume } : {}),
       ...(resumeOpts.forkSession ? { forkSession: true } : {}),
       ...(this.spec.model ? { model: this.spec.model } : {}),
-      ...(this.spec.systemInstructions ? { appendSystemPrompt: this.spec.systemInstructions } : {}),
+      ...(this.spec.systemInstructions
+        ? {
+            systemPrompt: {
+              type: 'preset' as const,
+              preset: 'claude_code' as const,
+              append: this.spec.systemInstructions,
+            },
+          }
+        : {}),
       disallowedTools: [...CLAUDE_DISALLOWED_SUBAGENT_TOOLS],
       mcpServers: {
         'dsh-nexus': {

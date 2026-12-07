@@ -609,6 +609,14 @@ export class NexusCoordinator {
           parentSessionId: sourcePeer.peerId,
           seedLength: forkMode === 'native' ? closedPrefix.length : undefined,
         });
+        if (forkMode === 'native' && host.prepareNativeFork) {
+          try {
+            await host.prepareNativeFork();
+          } catch (nativeForkErr) {
+            await host.dispose().catch(() => {});
+            throw nativeForkErr;
+          }
+        }
       } catch (forkErr) {
         if (forkMode !== 'native') {
           throw forkErr;

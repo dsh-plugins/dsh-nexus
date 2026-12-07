@@ -480,4 +480,96 @@ describe('DSH 0.2.2 AgentFactory 代理、snapshotEvents、persistence.open 与�
     assert.equal(agentRegistry.factory.target, baseFactory);
     await coordinator.dispose();
   });
+
+  it('coordinator.forkPeer 在 prepareNativeFork 失败时销毁失败宿主并降级为 cross-harness-seed', async () => {
+    const forkAdapter: HarnessAdapter = {
+      id: 'agy',
+      displayName: 'AGY',
+      capabilities: {
+        supportsNativeFork: true,
+        supportsSteerInTurn: false,
+        supportsStreamingChunks: true,
+        supportsNativeApprovals: true,
+        supportsUserQuestions: true,
+      },
+      probeAvailability: async () => ({ available: true }),
+      openSession: async () => {
+        throw new Error('not used in mocked bridge test');
+      },
+    };
+    const { coordinator, messageBus } = createTestCoordinator(
+      'dshn-fork-fallback',
+      new Map([['agy', forkAdapter]]),
+    );
+
+    let failedHostDisposed = false;
+    let createCalls = 0;
+    const sentPrompts: string[] = [];
+
+    coordinator.attachHostBridge({
+      async createPeerSession({ peer, seedEvents }) {
+        createCalls += 1;
+        if (seedEvents !== undefined) {
+          return {
+            peerId: peer.peerId,
+            sendPrompt: async () => {},
+            cancelTurn: async () => {},
+            prepareNativeFork: async () => {
+              throw new Error('runtime does not advertise session/fork');
+            },
+            readEvents: () => [],
+            readTranscriptSummary: () => ({ cursor: 0, summaryText: '', modifiedFiles: [] }),
+            dispose: async () => {
+              failedHostDisposed = true;
+            },
+          };
+        }
+        return {
+          peerId: peer.peerId,
+          sendPrompt: async (input) => {
+            sentPrompts.push(input.text);
+          },
+          cancelTurn: async () => {},
+          readEvents: () => [],
+          readTranscriptSummary: () => ({ cursor: 0, summaryText: '', modifiedFiles: [] }),
+          dispose: async () => {},
+        };
+      },
+      async ensureLivePeerHost() {
+        throw new Error('not expected');
+      },
+      async readSessionEvents() {
+        return [
+          { type: 'user/message', seq: 0, data: { content: 'hi' } },
+          { type: 'assistant/message', seq: 1, data: { content: 'hello' } },
+        ];
+      },
+    });
+
+    const { nexus, initialPeer } = await coordinator.createNexus({
+      name: 'ForkFallbackMesh',
+      cwd: '/tmp',
+      initialPeer: { alias: 'src', harness: 'agy', role: 'architect' },
+    });
+    initialPeer.nativeHandle = 'native-session-src';
+    initialPeer.status = 'idle';
+    createCalls = 0;
+
+    const result = await coordinator.forkPeer(undefined, nexus.id, {
+      fromPeer: initialPeer.peerId,
+      alias: 'forked-agy',
+      prompt: 'continue analysis',
+    });
+
+    assert.equal(failedHostDisposed, true);
+    assert.equal(createCalls, 2);
+    assert.equal(result.forkMode, 'cross-harness-seed');
+    assert.equal(result.peer.forkMode, 'cross-harness-seed');
+    assert.ok(result.diagnostic?.includes('cross-harness-seed'));
+    assert.equal(sentPrompts.length, 1);
+    assert.ok(sentPrompts[0].includes('continue analysis'));
+
+    await coordinator.dispose();
+    messageBus.dispose();
+  });
 });

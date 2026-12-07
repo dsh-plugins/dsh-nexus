@@ -182,15 +182,10 @@ export class EventTranslator {
             step,
             message: {
               id: `msg-${randomUUID().slice(0, 12)}`,
-              role: 'user',
-              content: [
-                {
-                  type: 'tool-result',
-                  toolCallId: event.callId,
-                  content: [{ type: 'text', text: event.contentText }],
-                  isError: event.isError,
-                },
-              ],
+              role: 'tool',
+              toolCallId: event.callId,
+              isError: event.isError,
+              content: [{ type: 'text', text: event.contentText }],
               source: {
                 kind: 'tool',
                 callId: event.callId,
@@ -318,15 +313,10 @@ export class EventTranslator {
           step: closedStep,
           message: {
             id: `msg-${randomUUID().slice(0, 12)}`,
-            role: 'user',
-            content: [
-              {
-                type: 'tool-result',
-                toolCallId: tool.callId,
-                content: [{ type: 'text', text: '[dsh-nexus] 工具执行被中止或外部进程已退出。' }],
-                isError: true,
-              },
-            ],
+            role: 'tool',
+            toolCallId: tool.callId,
+            isError: true,
+            content: [{ type: 'text', text: '[dsh-nexus] 工具执行被中止或外部进程已退出。' }],
             source: { kind: 'tool', callId: tool.callId },
           },
           error: { name: 'ToolAbortedError', code: 'ABORTED' },

@@ -76,6 +76,18 @@ describe('Token 口径规整、Fork 前缀截断与事件翻译', () => {
       | (typeof logged[number] & { sourceEventSeqs?: number[] })
       | undefined;
     assert.ok(callEvent && resultEvent);
+    const resultMessage = (resultEvent.data as {
+      message?: {
+        role?: string;
+        toolCallId?: string;
+        isError?: boolean;
+        content?: Array<{ type?: string; text?: string }>;
+      };
+    }).message;
+    assert.equal(resultMessage?.role, 'tool');
+    assert.ok(resultMessage?.toolCallId);
+    assert.equal(typeof resultMessage?.isError, 'boolean');
+    assert.equal(resultMessage?.content?.[0]?.type, 'text');
     assert.equal(types[types.length - 2], 'step/end');
     assert.equal(types[types.length - 1], 'turn/end');
   });
@@ -117,6 +129,18 @@ describe('Token 口径规整、Fork 前缀截断与事件翻译', () => {
     assert.deepEqual(stepsStarted, [1, 2]);
     assert.deepEqual(assistantSteps, [1, 2]);
     assert.deepEqual(resultEvent?.sourceEventSeqs, [callSeq!]);
+    const resultMessage = (resultEvent?.data as {
+      message?: {
+        role?: string;
+        toolCallId?: string;
+        isError?: boolean;
+        content?: Array<{ type?: string; text?: string }>;
+      };
+    } | undefined)?.message;
+    assert.equal(resultMessage?.role, 'tool');
+    assert.ok(resultMessage?.toolCallId);
+    assert.equal(typeof resultMessage?.isError, 'boolean');
+    assert.equal(resultMessage?.content?.[0]?.type, 'text');
   });
 
   it('EventTranslator 在工具后仅凭 turn-completed.answerText 与汇总 usage 收尾时也能完整落盘', () => {
