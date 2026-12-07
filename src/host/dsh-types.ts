@@ -68,7 +68,7 @@ export interface DshAgentRegistryLike {
   setFactory(factory: DshAgentFactoryLike): () => void;
   create(options: Record<string, unknown>): Promise<DshAgentHandle>;
   resume(options: Record<string, unknown>): Promise<DshAgentHandle>;
-  enter(agent: DshAgentLike, owner?: DshAgentLike): () => void;
+  enter(agent: DshAgentLike): () => void;
   announce(agent: DshAgentLike, source?: string, signal?: AbortSignal): void | Promise<void>;
   get(id: string): DshAgentLike | undefined;
   list(): DshAgentLike[];

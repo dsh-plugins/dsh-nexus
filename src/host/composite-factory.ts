@@ -173,7 +173,7 @@ export function installCompositeAgentFactory(params: {
           commitObj?.commit?.();
         }
 
-        detachAgent = agents.enter(agent, ownerCtx.agent);
+        detachAgent = agents.enter(agent);
         await agents.announce(agent, 'startup', signal);
         if (agents.announce.length <= 1) {
           ctx.emit?.('agent/session-start', { agent, source: 'startup' });
@@ -276,7 +276,7 @@ export function installCompositeAgentFactory(params: {
             commitObj?.commit?.();
           }
 
-          detachAgent = agents.enter(agent, ownerCtx.agent);
+          detachAgent = agents.enter(agent);
           await agents.announce(agent, 'resume', signal);
           if (agents.announce.length <= 1) {
             ctx.emit?.('agent/session-start', { agent, source: 'resume' });
@@ -352,7 +352,7 @@ export function installCompositeAgentFactory(params: {
           )(agent.ctx, agent);
           commitObj?.commit?.();
         }
-        detachAgent = agents.enter(agent, ownerCtx.agent);
+        detachAgent = agents.enter(agent);
         await agents.announce(agent, 'resume', signal);
         if (agents.announce.length <= 1) {
           ctx.emit?.('agent/session-start', { agent, source: 'resume' });

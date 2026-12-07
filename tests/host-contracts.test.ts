@@ -344,6 +344,9 @@ describe('DSH 0.2.2 AgentFactory 代理、snapshotEvents、persistence.open 与�
     };
 
     const mockCtx: HostCordisContext = {
+      get agent(): never {
+        throw new Error('cannot get property "agent" without inject');
+      },
       on(event, listener) {
         if (event === 'agent/status') {
           statusListeners.push(listener);
