@@ -22,19 +22,47 @@ export function registerNexusHttp(
     }
   });
 
-  const connection = loader.services.get('connection') as
-    | { authorizeIndex(req: IncomingMessage, res: ServerResponse): boolean }
-    | undefined;
-
   const unregister = loader.web.register(
     NEXUS_API_PREFIX,
     (req: IncomingMessage, res: ServerResponse) => {
       void (async () => {
+        const connection = loader.services.get('connection') as
+          | {
+              authorizeIndex?(req: IncomingMessage, res: ServerResponse): boolean;
+              admit?(req: IncomingMessage):
+                | { rejection: number }
+                | { peer?: { principal?: { kind?: string }; signal?: AbortSignal } };
+            }
+          | undefined;
         if (!connection) {
           reply(res, 503, { error: '宿主 connection 鉴权服务未就绪，拒绝访问。' });
           return;
         }
-        if (!connection.authorizeIndex(req, res)) {
+        if (typeof connection.authorizeIndex === 'function') {
+          if (!connection.authorizeIndex(req, res)) {
+            return;
+          }
+        } else if (typeof connection.admit === 'function') {
+          const admission = connection.admit(req);
+          if ('rejection' in admission) {
+            reply(res, admission.rejection, { error: '未通过宿主会话鉴权。' });
+            return;
+          }
+          const peer = admission.peer;
+          if (!peer?.signal || !peer.principal) {
+            reply(res, 503, { error: '宿主会话鉴权上下文缺失。' });
+            return;
+          }
+          if (peer.signal.aborted) {
+            reply(res, 401, { error: '宿主会话鉴权已失效。' });
+            return;
+          }
+          if (peer.principal.kind !== 'owner') {
+            reply(res, 403, { error: '仅允许本机属主访问 dsh-nexus 接口。' });
+            return;
+          }
+        } else {
+          reply(res, 503, { error: '宿主 connection 鉴权接口不可用，拒绝访问。' });
           return;
         }
         const origin = req.headers.origin;

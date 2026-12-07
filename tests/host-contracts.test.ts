@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { EventEmitter } from 'node:events';
 import type { HostAPI } from '@dsh-plugin/dsh-loader';
 import {
   AtomicJsonStore,
@@ -15,6 +16,7 @@ import { buildNexusToolCatalog } from '../src/mcp/tool-catalog.js';
 import { extractWritePathsFromToolArgs, jsonSchemaToDshParameterSpec } from '../src/host/index.js';
 import { installCompositeAgentFactory } from '../src/host/composite-factory.js';
 import { ExternalHarnessAgent, getSessionEvents } from '../src/host/external-agent.js';
+import { registerNexusHttp } from '../src/host/http.js';
 import { registerNexusProjection } from '../src/host/projection.js';
 import type { DshAgentFactoryLike, DshSessionLike, HostCordisContext } from '../src/host/dsh-types.js';
 import { DshNativeAdapter } from '../src/harness/dsh-native-adapter.js';
@@ -586,6 +588,65 @@ describe('DSH 0.2.2 AgentFactory 代理、snapshotEvents、persistence.open 与�
     assert.equal(sentPrompts.length, 1);
     assert.ok(sentPrompts[0].includes('continue analysis'));
 
+    await coordinator.dispose();
+    messageBus.dispose();
+  });
+
+  it('registerNexusHttp 按请求延迟解析晚注册的 connection 鉴权服务', async () => {
+    const { coordinator, messageBus } = createTestCoordinator('dshn-http-lazy-conn');
+    let connectionService: { authorizeIndex?: () => boolean } | undefined;
+    let routeHandler: ((req: any, res: any) => void) | undefined;
+
+    const fakeLoader = {
+      services: {
+        get: (key: string) => (key === 'connection' ? connectionService : undefined),
+      },
+      web: {
+        register(_prefix: string, handler: (req: any, res: any) => void) {
+          routeHandler = handler;
+          return () => {};
+        },
+      },
+    } as unknown as HostAPI;
+
+    const disposeHttp = registerNexusHttp(fakeLoader, coordinator, { error: () => {} });
+    assert.ok(routeHandler);
+
+    const invokeGet = async (urlPath: string) => {
+      const req = Object.assign(new EventEmitter(), {
+        method: 'GET',
+        url: urlPath,
+        headers: { host: '127.0.0.1:3080' },
+        [Symbol.asyncIterator]: async function* () {},
+      });
+      return new Promise<{ status: number; body: any }>((resolve) => {
+        let status = 200;
+        const res = {
+          destroyed: false,
+          writableEnded: false,
+          writeHead(code: number) {
+            status = code;
+          },
+          end(chunk?: string) {
+            this.writableEnded = true;
+            resolve({ status, body: chunk ? JSON.parse(chunk) : null });
+          },
+        };
+        routeHandler!(req, res);
+      });
+    };
+
+    // 1. 注册时 connection 尚未就绪 -> 返回 503
+    const beforeMount = await invokeGet('/_dsh/dsh-nexus/nexuses');
+    assert.equal(beforeMount.status, 503);
+
+    // 2. connection 服务晚于 dsh-nexus 就绪 -> 后续请求立即放行返回 200
+    connectionService = { authorizeIndex: () => true };
+    const afterMount = await invokeGet('/_dsh/dsh-nexus/nexuses');
+    assert.equal(afterMount.status, 200);
+    assert.deepEqual(afterMount.body.nexuses, []);
+
+    disposeHttp();
     await coordinator.dispose();
     messageBus.dispose();
   });
