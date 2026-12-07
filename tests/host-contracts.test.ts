@@ -17,6 +17,7 @@ import { extractWritePathsFromToolArgs, jsonSchemaToDshParameterSpec } from '../
 import { installCompositeAgentFactory } from '../src/host/composite-factory.js';
 import { ExternalHarnessAgent, getSessionEvents } from '../src/host/external-agent.js';
 import { registerNexusHttp } from '../src/host/http.js';
+import { registerNexusPresets } from '../src/host/presets.js';
 import { registerNexusProjection } from '../src/host/projection.js';
 import type { DshAgentFactoryLike, DshSessionLike, HostCordisContext } from '../src/host/dsh-types.js';
 import { DshNativeAdapter } from '../src/harness/dsh-native-adapter.js';
@@ -649,5 +650,45 @@ describe('DSH 0.2.2 AgentFactory 代理、snapshotEvents、persistence.open 与�
     disposeHttp();
     await coordinator.dispose();
     messageBus.dispose();
+  });
+
+  it('registerNexusPresets 为 4 个预设提供合法 dsh-persona.prefix 与白名单模板变量', async () => {
+    const registered: Array<{
+      id: string;
+      plugins?: Array<{ id?: string; name?: string; config?: Record<string, unknown> }>;
+    }> = [];
+    const fakeLoader = {
+      services: {
+        get: (key: string) =>
+          key === 'agentPresets'
+            ? {
+                list: async () => [],
+                register: async (def: (typeof registered)[number]) => {
+                  registered.push(def);
+                  return async () => {};
+                },
+              }
+            : undefined,
+      },
+    } as unknown as HostAPI;
+
+    const cleanup = await registerNexusPresets(fakeLoader, tmpdir(), { warn: () => {}, error: () => {} });
+    assert.deepEqual(
+      registered.map((r) => r.id),
+      ['nexus-dsh', 'nexus-codex', 'nexus-agy', 'nexus-claude'],
+    );
+    const allowedVars = new Set(['model', 'provider']);
+    for (const def of registered) {
+      const persona = def.plugins?.find((p) => p.name === '@deepseek-ai/dsh-persona');
+      assert.ok(persona, `${def.id} 缺少 dsh-persona`);
+      assert.equal(typeof persona.config?.prefix, 'string');
+      assert.ok((persona.config?.prefix as string).length > 0);
+      assert.equal(persona.config?.text, undefined);
+      const vars = [...(persona.config?.prefix as string).matchAll(/\{\{(\w+)\}\}/g)].map((m) => m[1]);
+      for (const v of vars) {
+        assert.ok(allowedVars.has(v), `${def.id} 包含未注册模板变量 {{${v}}}`);
+      }
+    }
+    await cleanup();
   });
 });

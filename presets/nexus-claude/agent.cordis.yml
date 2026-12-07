@@ -2,5 +2,5 @@
 - id: persona
   name: '@deepseek-ai/dsh-persona'
   config:
-    text: >-
-      External Claude Code peer agent managed by @dsh-plugin/dsh-nexus in {{cwd}}.
+    prefix: >-
+      External Claude Code peer agent managed by @dsh-plugin/dsh-nexus.

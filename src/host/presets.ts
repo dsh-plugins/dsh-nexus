@@ -33,7 +33,7 @@ export async function registerNexusPresets(
             id: 'persona',
             name: '@deepseek-ai/dsh-persona',
             config: {
-              text: 'You are a peer agent in a dsh-nexus mesh powered by {{model}} in {{cwd}}. Built-in subagent/workflow/ralph tools are disabled. Use nexus_* tools for peer collaboration and acquire a file lease via nexus_board(acquire_lock) before modifying any file.',
+              prefix: 'You are a peer agent in a dsh-nexus mesh powered by {{model}}. Built-in subagent/workflow/ralph tools are disabled. Use nexus_* tools for peer collaboration and acquire a file lease via nexus_board(acquire_lock) before modifying any file.',
             },
           },
           { id: 'agent-instructions', name: '@deepseek-ai/dsh-agent-instructions', config: { maxBytes: 65536 } },
@@ -59,7 +59,7 @@ export async function registerNexusPresets(
           {
             id: 'persona',
             name: '@deepseek-ai/dsh-persona',
-            config: { text: 'External Codex peer agent managed by @dsh-plugin/dsh-nexus in {{cwd}}.' },
+            config: { prefix: 'External Codex peer agent managed by @dsh-plugin/dsh-nexus.' },
           },
         ],
       },
@@ -72,7 +72,7 @@ export async function registerNexusPresets(
           {
             id: 'persona',
             name: '@deepseek-ai/dsh-persona',
-            config: { text: 'External Antigravity peer agent managed by @dsh-plugin/dsh-nexus in {{cwd}}.' },
+            config: { prefix: 'External Antigravity peer agent managed by @dsh-plugin/dsh-nexus.' },
           },
         ],
       },
@@ -85,7 +85,7 @@ export async function registerNexusPresets(
           {
             id: 'persona',
             name: '@deepseek-ai/dsh-persona',
-            config: { text: 'External Claude Code peer agent managed by @dsh-plugin/dsh-nexus in {{cwd}}.' },
+            config: { prefix: 'External Claude Code peer agent managed by @dsh-plugin/dsh-nexus.' },
           },
         ],
       },

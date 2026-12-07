@@ -2,5 +2,5 @@
 - id: persona
   name: '@deepseek-ai/dsh-persona'
   config:
-    text: >-
-      External Antigravity (agy acp) peer agent managed by @dsh-plugin/dsh-nexus in {{cwd}}.
+    prefix: >-
+      External Antigravity (agy acp) peer agent managed by @dsh-plugin/dsh-nexus.
