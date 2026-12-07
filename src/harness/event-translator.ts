@@ -6,7 +6,7 @@ import type {
   NormalizedPrompt,
   NormalizedTokenUsage,
 } from '../protocol/types.js';
-import { OpenBracketTracker, type OpenBlockInfo } from './open-bracket-tracker.js';
+import { OpenBracketTracker } from './open-bracket-tracker.js';
 
 export interface DshSessionAppendPort {
   readonly id: string;
@@ -28,7 +28,6 @@ export interface DshSessionAppendPort {
  */
 export class EventTranslator {
   readonly tracker: OpenBracketTracker;
-  private chunkSeqs: number[] = [];
   private stepToolCalls: Array<{ id: string; name: string; arguments: string }> = [];
   private pendingToolCallsBuffer: Array<{ callId: string; name: string; argumentsJson: string }> = [];
   private stepMessageEmitted = false;
@@ -119,9 +118,10 @@ export class EventTranslator {
       case 'native-handle':
         return;
 
-      case 'model-resolved':
-        if (this.modelName !== event.model || !this.contextEmitted) {
-          this.modelName = event.model;
+      case 'model-resolved': {
+        const nextModel = event.model?.trim();
+        if (nextModel && (this.modelName !== nextModel || !this.contextEmitted)) {
+          this.modelName = nextModel;
           this.session.append('request/context', {
             provider: this.harness,
             model: this.modelName,
@@ -129,6 +129,7 @@ export class EventTranslator {
           this.contextEmitted = true;
         }
         return;
+      }
 
       case 'turn-started':
         this.ensureTurnAndStepOpen();
@@ -297,10 +298,6 @@ export class EventTranslator {
     const closedTurn = plan.activeTurn;
     const closedStep = plan.activeStep ?? 1;
 
-    for (const block of plan.openBlocks) {
-      this.appendBlockEnd(closedTurn, closedStep, block);
-    }
-
     if (!this.stepMessageEmitted) {
       this.emitAssistantMessageIfNonEmpty(closedTurn, closedStep, Boolean(this.latestUsage));
     }
@@ -374,49 +371,11 @@ export class EventTranslator {
   }
 
   private emitDelta(blockType: 'text' | 'reasoning', text: string): void {
-    const turn = this.tracker.currentTurn!;
-    const step = this.tracker.currentStep!;
-    const { index, newlyOpened } = this.tracker.appendBlockDelta(blockType, text);
-    if (newlyOpened) {
-      const startSeq = this.session.append('assistant/chunk', {
-        turn,
-        step,
-        chunk: { type: 'block-start', index, blockType },
-      }).seq;
-      this.chunkSeqs.push(startSeq);
-    }
-    const deltaSeq = this.session.append('assistant/chunk', {
-      turn,
-      step,
-      chunk: {
-        type: blockType === 'reasoning' ? 'reasoning-delta' : 'text-delta',
-        index,
-        text,
-      },
-    }).seq;
-    this.chunkSeqs.push(deltaSeq);
+    this.tracker.appendBlockDelta(blockType, text);
   }
 
   private flushOpenAssistantBlocks(): void {
-    const turn = this.tracker.currentTurn;
-    const step = this.tracker.currentStep;
-    if (turn === null || step === null) return;
-    for (const block of this.tracker.drainOpenBlocks()) {
-      this.appendBlockEnd(turn, step, block);
-    }
-  }
-
-  private appendBlockEnd(turn: number, step: number, block: OpenBlockInfo): void {
-    const seq = this.session.append('assistant/chunk', {
-      turn,
-      step,
-      chunk: {
-        type: 'block-end',
-        index: block.index,
-        block: { type: block.blockType, text: block.buffer },
-      },
-    }).seq;
-    this.chunkSeqs.push(seq);
+    this.tracker.drainOpenBlocks();
   }
 
   private emitAssistantMessageIfNonEmpty(turn: number, step: number, allowEmptyWithUsage: boolean): void {
@@ -451,18 +410,15 @@ export class EventTranslator {
           source: {
             kind: 'model',
             provider: this.harness,
-            model: this.modelName,
+            model: this.modelName || 'unknown',
           },
         },
+        stream: [],
         ...(this.latestUsage ? { usage: this.latestUsage } : {}),
       },
-      {
-        surfaceOp: 'append',
-        ...(this.chunkSeqs.length > 0 ? { sourceEventSeqs: [...this.chunkSeqs] } : {}),
-      },
+      { surfaceOp: 'append' },
     );
     this.stepMessageEmitted = true;
-    this.chunkSeqs = [];
     this.stepToolCalls = [];
     this.stepTextBuffer = '';
     this.stepReasoningBuffer = '';
@@ -470,7 +426,6 @@ export class EventTranslator {
   }
 
   private resetStepAccumulators(): void {
-    this.chunkSeqs = [];
     this.stepToolCalls = [];
     this.pendingToolCallsBuffer = [];
     this.stepMessageEmitted = false;

@@ -141,6 +141,13 @@ describe('Token 口径规整、Fork 前缀截断与事件翻译', () => {
     assert.ok(resultMessage?.toolCallId);
     assert.equal(typeof resultMessage?.isError, 'boolean');
     assert.equal(resultMessage?.content?.[0]?.type, 'text');
+    assert.equal(logged.some((e) => e.type === 'assistant/chunk'), false);
+    const assistantEvents = logged.filter((e) => e.type === 'assistant/message');
+    assert.equal(assistantEvents.length, 2);
+    for (const ev of assistantEvents) {
+      assert.equal(ev.sourceEventSeqs, undefined);
+      assert.ok(Array.isArray(ev.data.stream));
+    }
   });
 
   it('EventTranslator 在工具后仅凭 turn-completed.answerText 与汇总 usage 收尾时也能完整落盘', () => {
