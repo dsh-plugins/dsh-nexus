@@ -5,6 +5,8 @@ export interface DshSessionLike {
   readonly id: string;
   readonly seq: number;
   readonly events: readonly SessionEventLike[];
+  snapshotEvents?(fromSeq?: number, toSeqExclusive?: number): readonly SessionEventLike[];
+  readonly inheritedEventCount?: number;
   readonly header: {
     readonly id: string;
     readonly cwd?: string;
@@ -65,8 +67,8 @@ export interface DshAgentRegistryLike {
   setFactory(factory: DshAgentFactoryLike): () => void;
   create(options: Record<string, unknown>): Promise<DshAgentHandle>;
   resume(options: Record<string, unknown>): Promise<DshAgentHandle>;
-  enter(agent: DshAgentLike, owner: DshAgentLike | undefined): () => void;
-  announce(agent: DshAgentLike): void;
+  enter(agent: DshAgentLike, owner?: DshAgentLike): () => void;
+  announce(agent: DshAgentLike, source?: string, signal?: AbortSignal): void | Promise<void>;
   get(id: string): DshAgentLike | undefined;
   list(): DshAgentLike[];
   withInitiator<T>(agent: DshAgentLike, op: () => T): T;
@@ -82,6 +84,12 @@ export interface DshApprovalServiceLike {
   }): Promise<'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'>;
 }
 
+export interface DshUserQuestionAnswerItem {
+  id: string;
+  selected: string[];
+  custom?: string;
+}
+
 export interface DshUserQuestionsServiceLike {
   ask(req: {
     questions: Array<{
@@ -93,7 +101,9 @@ export interface DshUserQuestionsServiceLike {
     }>;
     agent?: DshAgentLike;
     signal?: AbortSignal;
-  }): Promise<{ answers?: Record<string, string | string[]> }>;
+  }): Promise<{
+    answers?: readonly DshUserQuestionAnswerItem[] | Record<string, string | string[]>;
+  }>;
 }
 
 export interface DshAgentPresetsServiceLike {
@@ -108,7 +118,29 @@ export interface DshAgentPresetsServiceLike {
   mount?(agentCtx: HostCordisContext, id?: string): Promise<unknown>;
 }
 
+export interface DshStoredSessionHandle {
+  readonly header?: DshSessionLike['header'];
+  readonly inheritedEventCount?: number;
+  read(
+    offset?: number,
+    length?: number,
+    options?: { signal?: AbortSignal },
+  ): Promise<{ events: SessionEventLike[]; eventState?: unknown }>;
+  append?(events: readonly unknown[]): Promise<void>;
+  flush?(): Promise<void>;
+  close(): Promise<void>;
+}
+
 export interface DshSessionPersistenceLike {
+  create?(
+    header: Record<string, unknown>,
+    options?: { inheritedEventCount?: number; signal?: AbortSignal },
+  ): Promise<DshStoredSessionHandle>;
+  open?(
+    id: string,
+    access: 'read' | 'write',
+    options?: { signal?: AbortSignal },
+  ): Promise<DshStoredSessionHandle>;
   prepare(id: string, signal?: AbortSignal): Promise<{
     session: DshSessionLike;
     [Symbol.dispose](): void;
@@ -119,16 +151,31 @@ export interface DshSessionPersistenceLike {
 export interface DshProjectionRegistryLike {
   register<S>(definition: {
     key: string;
-    schema: unknown;
-    init(): S;
+    stateSchema: unknown;
+    init(header?: unknown, inheritedEventCount?: number): S;
     apply(state: S, event: Record<string, unknown>): S;
-    view(state: S): unknown;
+    wire?: {
+      viewSchema: unknown;
+      view(state: S): unknown;
+      summary?: boolean;
+    };
     stateVersion: number;
-  }): () => void;
+  }):
+    | (() => void | Promise<void>)
+    | (PromiseLike<{ dispose(): Promise<void> | void; stateOf?(session: unknown): S }> & (() => void | Promise<void>));
+}
+
+export interface DshToolGuardExecution {
+  readonly name: string;
+  readonly arguments?: Record<string, unknown>;
+  readonly agent?: DshAgentLike;
 }
 
 export interface DshToolsRegistryLike {
   register?(definition: Record<string, unknown>): () => void;
+  guard?(
+    guardFn: (exec: DshToolGuardExecution) => string | { reason: string } | undefined,
+  ): () => void;
 }
 
 export interface HostCordisContext extends CordisContext {
@@ -145,5 +192,6 @@ export interface HostCordisContext extends CordisContext {
   readonly tools?: DshToolsRegistryLike;
   extend?(props: Record<string, unknown>): HostCordisContext;
   emit?(event: string, ...args: unknown[]): void;
+  on?(event: string, listener: (...args: any[]) => void, options?: { global?: boolean }): () => void;
   inject?(deps: readonly string[], callback: (ctx: HostCordisContext) => void | (() => void)): () => void;
 }

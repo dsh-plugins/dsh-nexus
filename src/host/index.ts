@@ -30,12 +30,135 @@ import { registerNexusPresets } from './presets.js';
 import { registerNexusProjection } from './projection.js';
 
 const WRITE_TOOL_NAMES = new Set([
+  'write',
+  'edit',
   'write_file',
   'edit_file',
   'str_replace_editor',
   'apply_patch',
   'create_file',
 ]);
+
+const DSH_ANNOTATION_KEYS = ['description', 'title', 'default', 'examples'] as const;
+const SCALAR_SCHEMA_TYPES = new Set(['string', 'number', 'integer', 'boolean', 'null']);
+
+function convertSchemaNode(
+  node: Record<string, unknown>,
+  allowRequired: boolean,
+  isRequiredProperty = false,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const key of DSH_ANNOTATION_KEYS) {
+    if (Object.hasOwn(node, key) && node[key] !== undefined) {
+      out[key] = node[key];
+    }
+  }
+  if (allowRequired && isRequiredProperty) {
+    out.required = true;
+  }
+
+  if (Array.isArray(node.oneOf) && node.oneOf.length >= 2) {
+    out.oneOf = node.oneOf.map((branch) =>
+      branch && typeof branch === 'object' && !Array.isArray(branch)
+        ? convertSchemaNode(branch as Record<string, unknown>, false, false)
+        : { type: 'json' },
+    );
+    return out;
+  }
+
+  const nodeType = typeof node.type === 'string' ? node.type : undefined;
+  if (nodeType === 'array') {
+    out.type = 'array';
+    if (node.items && typeof node.items === 'object' && !Array.isArray(node.items)) {
+      out.items = convertSchemaNode(node.items as Record<string, unknown>, false, false);
+    }
+    return out;
+  }
+
+  if (nodeType === 'object') {
+    out.type = 'object';
+    out.additionalProperties = typeof node.additionalProperties === 'boolean' ? node.additionalProperties : false;
+    if (node.properties && typeof node.properties === 'object' && !Array.isArray(node.properties)) {
+      const reqSet = new Set(
+        Array.isArray(node.required) ? node.required.filter((x): x is string => typeof x === 'string') : [],
+      );
+      const propsOut: Record<string, Record<string, unknown>> = {};
+      for (const [propKey, propVal] of Object.entries(node.properties as Record<string, unknown>)) {
+        if (propVal && typeof propVal === 'object' && !Array.isArray(propVal)) {
+          propsOut[propKey] = convertSchemaNode(propVal as Record<string, unknown>, true, reqSet.has(propKey));
+        }
+      }
+      out.properties = propsOut;
+    }
+    return out;
+  }
+
+  if (nodeType && SCALAR_SCHEMA_TYPES.has(nodeType)) {
+    out.type = nodeType;
+    if (Array.isArray(node.enum) && node.enum.length > 0) {
+      out.enum = [...node.enum];
+    }
+    if (Object.hasOwn(node, 'const') && node.const !== undefined) {
+      out.const = node.const;
+    }
+    return out;
+  }
+
+  out.type = 'json';
+  return out;
+}
+
+/**
+ * 将标准 JSON Schema 对象转为 DSH `defineTool` 要求的 ParameterSchemaSpec 属性映射表：
+ * 顶层 `{ [paramName]: ValueSchema }`，`required` 下沉至各属性节点，剥离 `minimum`/`maximum`/`minItems` 等非白名单关键字。
+ */
+export function jsonSchemaToDshParameterSpec(
+  inputSchema: Record<string, unknown>,
+): Record<string, Record<string, unknown>> {
+  const properties =
+    inputSchema.properties && typeof inputSchema.properties === 'object' && !Array.isArray(inputSchema.properties)
+      ? (inputSchema.properties as Record<string, unknown>)
+      : {};
+  const requiredSet = new Set(
+    Array.isArray(inputSchema.required)
+      ? inputSchema.required.filter((item): item is string => typeof item === 'string')
+      : [],
+  );
+
+  const result: Record<string, Record<string, unknown>> = {};
+  for (const [propName, propSchema] of Object.entries(properties)) {
+    if (propSchema && typeof propSchema === 'object' && !Array.isArray(propSchema)) {
+      result[propName] = convertSchemaNode(propSchema as Record<string, unknown>, true, requiredSet.has(propName));
+    }
+  }
+  return result;
+}
+
+/**
+ * 从 DSH 各类写文件/补丁工具入参中提取全部目标文件路径（覆盖 `file_path` 与 `apply_patch`）。
+ */
+export function extractWritePathsFromToolArgs(toolName: string, args: Record<string, unknown>): string[] {
+  const paths: string[] = [];
+  for (const key of ['file_path', 'path', 'filePath', 'TargetFile', 'Path', 'AbsolutePath']) {
+    const val = args[key];
+    if (typeof val === 'string' && val.trim()) {
+      paths.push(val.trim());
+    }
+  }
+  if (toolName === 'apply_patch') {
+    const patchText =
+      typeof args.input === 'string' ? args.input : typeof args.patch === 'string' ? args.patch : undefined;
+    if (patchText) {
+      for (const line of patchText.split(/\r?\n/)) {
+        const match = line.match(/^\*\*\* (?:Add File|Update File|Delete File|Move to):\s*(.+)$/);
+        if (match?.[1]?.trim()) {
+          paths.push(match[1].trim());
+        }
+      }
+    }
+  }
+  return [...new Set(paths)];
+}
 
 function resolveDshHome(): string {
   const envHome = process.env.DSH_HOME;
@@ -227,7 +350,13 @@ export async function startNexusHost(ctx: HostCordisContext): Promise<void> {
         const def = loader.dsh.tools.defineTool({
           name: tool.name,
           description: tool.description,
-          parameters: tool.inputSchema,
+          parameters: jsonSchemaToDshParameterSpec(tool.inputSchema),
+          output: {
+            schema: { type: 'json' },
+            render: (_args: unknown, value: unknown) => [
+              { type: 'text', text: JSON.stringify(value, null, 2) },
+            ],
+          },
           execute: async (
             args: Record<string, unknown>,
             exec: { agent?: { id?: string; session?: { header?: { cwd?: string } }; options?: { model?: string } } },
@@ -258,45 +387,65 @@ export async function startNexusHost(ctx: HostCordisContext): Promise<void> {
       }
     }
 
-    const writeGateDisposer = loader.registry.tools.patchAll(
-      (def) => {
-        if (!def.name || !WRITE_TOOL_NAMES.has(def.name) || typeof def.execute !== 'function') {
-          return;
+    const checkWriteToolLease = (
+      toolName: string,
+      args: Record<string, unknown>,
+      agentId: string | undefined,
+    ): string | undefined => {
+      if (!agentId || !WRITE_TOOL_NAMES.has(toolName)) {
+        return undefined;
+      }
+      const found = coordinator.findPeerBySessionId(agentId);
+      if (!found || found.nexus.peers.filter((p) => p.status !== 'closed').length <= 1) {
+        return undefined;
+      }
+      const targetPaths = extractWritePathsFromToolArgs(toolName, args);
+      for (const targetPath of targetPaths) {
+        const check = leaseManager.checkWriteAccess(
+          found.nexus.id,
+          found.nexus.cwd,
+          found.peer.peerId,
+          targetPath,
+          true,
+        );
+        if (!check.allowed) {
+          return check.reason ?? `写入 "${targetPath}" 被 dsh-nexus 写锁拦截。`;
         }
-        const originalExecute = def.execute;
-        def.execute = async (args: Record<string, unknown>, exec: unknown) => {
-          const agentId = (exec as { agent?: { id?: string } })?.agent?.id;
-          if (agentId) {
-            const found = coordinator.findPeerBySessionId(agentId);
-            if (found && found.nexus.peers.filter((p) => p.status !== 'closed').length > 1) {
-              const targetPath =
-                typeof args.path === 'string'
-                  ? args.path
-                  : typeof args.filePath === 'string'
-                    ? args.filePath
-                    : typeof args.TargetFile === 'string'
-                      ? args.TargetFile
-                      : undefined;
-              if (targetPath) {
-                const check = leaseManager.checkWriteAccess(
-                  found.nexus.id,
-                  found.nexus.cwd,
-                  found.peer.peerId,
-                  targetPath,
-                  true,
-                );
-                if (!check.allowed) {
-                  throw new Error(check.reason);
-                }
-              }
-            }
+      }
+      return undefined;
+    };
+
+    if (typeof toolsRegistry?.guard === 'function') {
+      const guardDisposer = toolsRegistry.guard((exec) => {
+        const denial = checkWriteToolLease(
+          exec.name,
+          exec.arguments && typeof exec.arguments === 'object' ? exec.arguments : {},
+          exec.agent?.id,
+        );
+        return denial ? { reason: denial } : undefined;
+      });
+      cleanups.push(guardDisposer);
+    } else {
+      const writeGateDisposer = loader.registry.tools.patchAll(
+        (def) => {
+          if (!def.name || !WRITE_TOOL_NAMES.has(def.name) || typeof def.execute !== 'function') {
+            return;
           }
-          return originalExecute(args, exec);
-        };
-      },
-      { id: `${PACKAGE_NAME}:write-lease-gate` },
-    );
-    cleanups.push(writeGateDisposer);
+          const toolName = def.name;
+          const originalExecute = def.execute;
+          def.execute = async (args: Record<string, unknown>, exec: unknown) => {
+            const agentId = (exec as { agent?: { id?: string } })?.agent?.id;
+            const denial = checkWriteToolLease(toolName, args, agentId);
+            if (denial) {
+              throw new Error(denial);
+            }
+            return originalExecute(args, exec);
+          };
+        },
+        { id: `${PACKAGE_NAME}:write-lease-gate` },
+      );
+      cleanups.push(writeGateDisposer);
+    }
 
     cleanups.push(
       installCompositeAgentFactory({
@@ -308,7 +457,7 @@ export async function startNexusHost(ctx: HostCordisContext): Promise<void> {
       }),
     );
     cleanups.push(await registerNexusPresets(loader, dshHome, log));
-    cleanups.push(registerNexusProjection(loader));
+    cleanups.push(await registerNexusProjection(loader));
     cleanups.push(registerNexusHttp(loader, coordinator, log));
   } catch (error) {
     for (const cleanup of [...cleanups].reverse()) {

@@ -9,6 +9,12 @@ const nexusSessionProjectionSchema = z.object({
   pendingApprovalCount: z.number(),
 });
 
+const foldStateSchema = z.object({
+  harness: z.enum(['dsh-native', 'codex', 'agy-acp', 'claude-code']).nullable(),
+  model: z.string().optional(),
+  pendingApprovalIds: z.array(z.string()),
+});
+
 interface FoldState {
   harness: HarnessId | null;
   model?: string;
@@ -23,15 +29,15 @@ const PROVIDER_HARNESS_SET = new Set<HarnessId>(['dsh-native', 'codex', 'agy-acp
  * - `request/context` 识别外部 Harness 路由与模型名；
  * - `approval/asked` 与 `approval/decided` 实时统计本会话活跃待审批数量。
  */
-export function registerNexusProjection(loader: HostAPI): () => void {
+export async function registerNexusProjection(loader: HostAPI): Promise<() => void | Promise<void>> {
   const projections = loader.services.get('sessionProjections') as DshProjectionRegistryLike | undefined;
   if (!projections) {
     return () => {};
   }
 
-  return projections.register<FoldState>({
+  const registration = projections.register<FoldState>({
     key: 'nexusPeer',
-    schema: nexusSessionProjectionSchema.nullable(),
+    stateSchema: foldStateSchema,
     stateVersion: 2,
     init: () => ({ harness: null, pendingApprovalIds: [] }),
     apply: (state, event) => {
@@ -73,13 +79,38 @@ export function registerNexusProjection(loader: HostAPI): () => void {
 
       return state;
     },
-    view: (state) => {
-      if (!state.harness) return null;
-      return {
-        harness: state.harness,
-        ...(state.model ? { model: state.model } : {}),
-        pendingApprovalCount: state.pendingApprovalIds.length,
-      };
+    wire: {
+      viewSchema: nexusSessionProjectionSchema.nullable(),
+      view: (state) => {
+        if (!state.harness) return null;
+        return {
+          harness: state.harness,
+          ...(state.model ? { model: state.model } : {}),
+          pendingApprovalCount: state.pendingApprovalIds.length,
+        };
+      },
     },
   });
+
+  if (
+    registration
+    && (typeof registration === 'object' || typeof registration === 'function')
+    && 'then' in registration
+    && typeof registration.then === 'function'
+  ) {
+    const handle = (await registration) as
+      | { dispose?: () => void | Promise<void> }
+      | (() => void | Promise<void>)
+      | undefined;
+    if (handle && typeof (handle as { dispose?: unknown }).dispose === 'function') {
+      const disposeFn = (handle as { dispose: () => void | Promise<void> }).dispose;
+      return () => disposeFn();
+    }
+    if (typeof registration === 'function') {
+      return () => (registration as () => void | Promise<void>)();
+    }
+    return () => {};
+  }
+
+  return typeof registration === 'function' ? () => registration() : () => {};
 }
