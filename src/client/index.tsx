@@ -56,6 +56,10 @@ interface ClientSessionsService {
   open?(sessionId: string): void;
 }
 
+interface ClientUiWorkspaceService {
+  openSession?(target: string): void;
+}
+
 /**
  * DSH Web UI 客户端扩展入口：
  * - 100% 复用 DSH 原生对话区；
@@ -74,12 +78,17 @@ export function apply(ctx: ClientContext): void {
   const tabs = getService<SidebarRightTabsService>('sidebarRightTabs');
 
   const openSession = (sessionId: string) => {
+    const uiWorkspace = getService<ClientUiWorkspaceService>('uiWorkspace');
+    if (uiWorkspace?.openSession) {
+      uiWorkspace.openSession(sessionId);
+      return;
+    }
     const sessions = getService<ClientSessionsService>('sessions');
     if (sessions?.open) {
       sessions.open(sessionId);
       return;
     }
-    console.error(`[dsh-nexus] 无法跳转到会话 ${sessionId}：客户端 sessions.open 服务不可用。`);
+    console.error(`[dsh-nexus] 无法跳转到会话 ${sessionId}：客户端 uiWorkspace.openSession 与 sessions.open 服务均不可用。`);
   };
 
   const openNexusPanel = (nexusId = 'overview') => {
@@ -145,8 +154,17 @@ export function apply(ctx: ClientContext): void {
     );
   }
 
-  function ApprovalDock({ session }: { session: { id: string } }): React.ReactElement | null {
-    return <GlobalApprovalBanner currentSessionId={session.id} onOpenSession={openSession} />;
+  function ApprovalDock({
+    session,
+  }: {
+    session?: { id?: string; sessionId?: string };
+  }): React.ReactElement | null {
+    return (
+      <GlobalApprovalBanner
+        currentSessionId={session?.sessionId ?? session?.id ?? ''}
+        onOpenSession={openSession}
+      />
+    );
   }
 
   ctx.effect(() => injectStyle(name, 'nexus.css', NEXUS_CSS), 'dsh-nexus:styles');
