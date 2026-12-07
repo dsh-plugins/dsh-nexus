@@ -4,6 +4,14 @@ import { PACKAGE_NAME, type PeerRecord } from '../protocol/types.js';
 import { controlPeerApi, useNexusList, useNexusSnapshot } from './api.js';
 import { GlobalApprovalBanner } from './approval-banner.js';
 import { BlackboardView, FileLeasesView } from './blackboard.js';
+import {
+  NEXUS_MAIN_PANEL_ID,
+  NEXUS_RESOURCE_PREFIX,
+  openNexusSurface,
+  parseNexusContentId,
+  type LayoutLike,
+  type SidebarRightLike,
+} from './client-helpers.js';
 import { NexusActionModal, type ModalMode } from './create-modal.js';
 import { NEXUS_CSS } from './style.js';
 import { NexusToolCard, type ToolViewOwnerProps } from './tool-presenters.js';
@@ -12,7 +20,6 @@ import { TopologyGraph } from './topology.js';
 export const name = PACKAGE_NAME;
 export const inject = ['dshLoaderUi', 'slots'];
 
-const RESOURCE_PREFIX = 'dsh-resource://dsh-nexus/';
 const NEXUS_TOOL_NAMES = [
   'nexus_list_peers',
   'nexus_spawn_peer',
@@ -26,19 +33,17 @@ const NEXUS_TOOL_NAMES = [
 
 interface ClientContext {
   dshLoaderUi: DshLoaderUi;
+  get?(key: string): unknown;
+  inject?(deps: readonly string[], callback: (scope: ClientContext) => void): unknown;
   effect(effect: () => () => void, label?: string): unknown;
 }
 
 interface SlotsService {
   inject(name: string, callback: () => () => void): () => void;
   register(
-    options: { name: string; id?: string; key?: string; order?: number },
+    options: { name: string; id?: string; key?: string; order?: number; label?: string | (() => string) },
     component: React.ComponentType<any>,
   ): () => void;
-}
-
-interface SidebarRightService {
-  openResource(address: string, options: { kind: string; preferNewPane?: boolean }): void;
 }
 
 interface SidebarRightTabsService {
@@ -63,19 +68,18 @@ interface ClientUiWorkspaceService {
 /**
  * DSH Web UI 客户端扩展入口：
  * - 100% 复用 DSH 原生对话区；
- * - 注册侧栏 Nexus 面板（Peer 分组、SVG 拓扑图、黑板、文件锁）、页脚快捷入口、会话头徽标、底部全局审批横幅及 8 个工具 Presenter。
+ * - 注册左侧全局 Nexus 面板（sidebar.panellist + main）以及响应式右侧栏面板（sidebarRight / sidebarRightTabs）、
+ *   页脚快捷入口、会话头徽标、底部全局审批横幅及 8 个工具 Presenter。
  */
 export function apply(ctx: ClientContext): void {
   const getService = <T,>(key: string): T | undefined => {
-    return ctx.dshLoaderUi.services?.get(key) as T | undefined;
+    return (ctx.dshLoaderUi.services?.get(key) ?? ctx.get?.(key)) as T | undefined;
   };
 
   const slots = getService<SlotsService>('slots');
   if (!slots) {
     throw new Error('dsh-nexus-client 缺少必须的客户端槽位服务 slots。');
   }
-  const sidebar = getService<SidebarRightService>('sidebarRight');
-  const tabs = getService<SidebarRightTabsService>('sidebarRightTabs');
 
   const openSession = (sessionId: string) => {
     const uiWorkspace = getService<ClientUiWorkspaceService>('uiWorkspace');
@@ -91,16 +95,23 @@ export function apply(ctx: ClientContext): void {
     console.error(`[dsh-nexus] 无法跳转到会话 ${sessionId}：客户端 uiWorkspace.openSession 与 sessions.open 服务均不可用。`);
   };
 
-  const openNexusPanel = (nexusId = 'overview') => {
-    if (!sidebar) {
-      console.warn('[dsh-nexus] 当前布局未提供 sidebarRight 服务，无法打开右侧面板。');
-      return;
-    }
-    sidebar.openResource(`${RESOURCE_PREFIX}${encodeURIComponent(nexusId)}`, {
-      kind: 'dsh-nexus',
-      preferNewPane: false,
+  const openNexusPanel = (nexusId = 'overview', options?: { preferGlobal?: boolean }) => {
+    openNexusSurface({
+      nexusId,
+      preferGlobal: options?.preferGlobal,
+      sidebar: getService<SidebarRightLike>('sidebarRight'),
+      layout: getService<LayoutLike>('layout'),
+      warn: (msg) => console.warn(msg),
     });
   };
+
+  function NexusPanelIcon({ size }: { size?: number }): React.ReactElement {
+    return <Icon name="Apps" size={size ?? 16} />;
+  }
+
+  function GlobalMainPanel(): React.ReactElement {
+    return <NexusWorkspacePanel onOpenSession={openSession} />;
+  }
 
   function SidebarTab({
     useTabInfo,
@@ -108,10 +119,10 @@ export function apply(ctx: ClientContext): void {
     useTabInfo(): { tab: { contentId: string } };
   }): React.ReactElement {
     const { tab } = useTabInfo();
-    const initialId = decodeURIComponent(tab.contentId.slice(RESOURCE_PREFIX.length)) || 'overview';
+    const initialId = parseNexusContentId(tab?.contentId);
     return (
       <NexusWorkspacePanel
-        initialNexusId={initialId === 'overview' ? undefined : initialId}
+        initialNexusId={initialId}
         onOpenSession={openSession}
       />
     );
@@ -155,13 +166,15 @@ export function apply(ctx: ClientContext): void {
   }
 
   function ApprovalDock({
+    sessionId,
     session,
   }: {
+    sessionId?: string;
     session?: { id?: string; sessionId?: string };
   }): React.ReactElement | null {
     return (
       <GlobalApprovalBanner
-        currentSessionId={session?.sessionId ?? session?.id ?? ''}
+        currentSessionId={sessionId ?? session?.sessionId ?? session?.id ?? ''}
         onOpenSession={openSession}
       />
     );
@@ -169,41 +182,40 @@ export function apply(ctx: ClientContext): void {
 
   ctx.effect(() => injectStyle(name, 'nexus.css', NEXUS_CSS), 'dsh-nexus:styles');
 
-  if (tabs && sidebar) {
-    ctx.effect(
-      () =>
-        tabs.register({
-          id: name,
-          kind: 'dsh-nexus',
-          keepMounted: true,
-          patterns: [`${RESOURCE_PREFIX}**`],
-          title: () => 'Nexus 协同网络',
-          canOpen: (addr) => addr.startsWith(RESOURCE_PREFIX),
-        }),
-      'dsh-nexus:tabs',
-    );
-
-    ctx.effect(
-      () => slots.inject('sidebar.right.pane.tab', () => slots.register({ name: 'sidebar.right.pane.tab', key: name }, SidebarTab)),
-      'dsh-nexus:right-tab',
-    );
-
-    ctx.effect(
-      () =>
-        slots.inject('conversation.session.header.actions', () =>
-          slots.register({ name: 'conversation.session.header.actions', id: name, order: 12 }, HeaderAction),
+  ctx.effect(
+    () =>
+      slots.inject('sidebar.panellist', () =>
+        slots.register(
+          { name: 'sidebar.panellist', id: NEXUS_MAIN_PANEL_ID, order: 30, label: () => 'Nexus 网状协同' },
+          NexusPanelIcon,
         ),
-      'dsh-nexus:header-action',
-    );
+      ),
+    'dsh-nexus:panel-list',
+  );
 
-    ctx.effect(
-      () =>
-        slots.inject('sidebar.footer.action', () =>
-          slots.register({ name: 'sidebar.footer.action', id: name, order: 20 }, FooterAction),
-        ),
-      'dsh-nexus:footer-action',
-    );
-  }
+  ctx.effect(
+    () =>
+      slots.inject('main', () =>
+        slots.register({ name: 'main', key: NEXUS_MAIN_PANEL_ID }, GlobalMainPanel),
+      ),
+    'dsh-nexus:main-panel',
+  );
+
+  ctx.effect(
+    () =>
+      slots.inject('conversation.session.header.actions', () =>
+        slots.register({ name: 'conversation.session.header.actions', id: name, order: 12 }, HeaderAction),
+      ),
+    'dsh-nexus:header-action',
+  );
+
+  ctx.effect(
+    () =>
+      slots.inject('sidebar.footer.action', () =>
+        slots.register({ name: 'sidebar.footer.action', id: name, order: 20 }, FooterAction),
+      ),
+    'dsh-nexus:footer-action',
+  );
 
   ctx.effect(
     () =>
@@ -224,6 +236,48 @@ export function apply(ctx: ClientContext): void {
       `dsh-nexus:tool:${toolName}`,
     );
   }
+
+  const mountRightSidebar = (scopeCtx: ClientContext) => {
+    const tabs = (scopeCtx.get?.('sidebarRightTabs') ?? getService<SidebarRightTabsService>('sidebarRightTabs')) as
+      | SidebarRightTabsService
+      | undefined;
+    const sidebar = (scopeCtx.get?.('sidebarRight') ?? getService<SidebarRightLike>('sidebarRight')) as
+      | SidebarRightLike
+      | undefined;
+    if (!tabs || !sidebar) {
+      return;
+    }
+
+    const effectFn = typeof scopeCtx.effect === 'function' ? scopeCtx.effect.bind(scopeCtx) : ctx.effect.bind(ctx);
+    effectFn(
+      () =>
+        tabs.register({
+          id: name,
+          kind: 'dsh-nexus',
+          keepMounted: true,
+          patterns: [`${NEXUS_RESOURCE_PREFIX}**`],
+          title: () => 'Nexus 协同网络',
+          canOpen: (addr) => addr.startsWith(NEXUS_RESOURCE_PREFIX),
+        }),
+      'dsh-nexus:tabs',
+    );
+
+    effectFn(
+      () =>
+        slots.inject('sidebar.right.pane.tab', () =>
+          slots.register({ name: 'sidebar.right.pane.tab', key: name }, SidebarTab),
+        ),
+      'dsh-nexus:right-tab',
+    );
+  };
+
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['sidebarRight', 'sidebarRightTabs'], (scope) => {
+      mountRightSidebar(scope);
+    });
+  } else {
+    mountRightSidebar(ctx);
+  }
 }
 
 function NexusWorkspacePanel({
@@ -237,6 +291,12 @@ function NexusWorkspacePanel({
   const [selectedId, setSelectedId] = React.useState<string | undefined>(initialNexusId);
   const [tab, setTab] = React.useState<'peers' | 'topology' | 'board' | 'locks'>('peers');
   const [modal, setModal] = React.useState<ModalMode | null>(null);
+
+  React.useEffect(() => {
+    if (initialNexusId) {
+      setSelectedId(initialNexusId);
+    }
+  }, [initialNexusId]);
 
   React.useEffect(() => {
     if (!selectedId && nexuses.length > 0) {

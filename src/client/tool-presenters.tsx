@@ -1,7 +1,14 @@
 import * as React from 'react';
 import { Icon } from '@dsh-plugin/dsh-loader/client';
+import { extractToolArgsRaw, extractToolResultText } from './client-helpers.js';
 
-/** DSH `dsh-client-ui-tool` 实际传入的运行中调用或已结算结果节点。 */
+/** DSH `dsh-client-ui-tool` 实际传入的准备中/运行中调用或已结算结果节点。 */
+export interface DshPreparingToolCall {
+  callId: string;
+  name: string;
+  phase: 'preparing';
+}
+
 export interface DshRunningToolCall {
   callId: string;
   name: string;
@@ -21,20 +28,9 @@ export interface DshToolResultNode {
 export interface ToolViewOwnerProps {
   callId: string;
   toolName: string;
-  block: DshRunningToolCall | DshToolResultNode;
+  phase?: 'preparing' | 'start' | 'result';
+  block: DshPreparingToolCall | DshRunningToolCall | DshToolResultNode;
   onOpenSession(sessionId: string): void;
-}
-
-function extractArgsRaw(block: DshRunningToolCall | DshToolResultNode): string | undefined {
-  return 'argsRaw' in block ? block.argsRaw : block.call?.argsRaw;
-}
-
-function extractResultText(block: DshRunningToolCall | DshToolResultNode): string | undefined {
-  if (!('kind' in block) || block.kind !== 'tool-result') return undefined;
-  const texts = block.content
-    .filter((c) => c.type === 'text' && typeof c.text === 'string' && c.text.trim())
-    .map((c) => c.text!.trim());
-  return texts.length > 0 ? texts.join('\n') : undefined;
 }
 
 /**
@@ -47,9 +43,10 @@ export function NexusToolCard({
   onOpenSession,
 }: ToolViewOwnerProps): React.ReactElement {
   const [expanded, setExpanded] = React.useState(false);
-  const argsRaw = extractArgsRaw(block);
-  const resultText = extractResultText(block);
-  const isError = 'kind' in block && block.kind === 'tool-result' ? block.isError : false;
+  const argsRaw = extractToolArgsRaw(block);
+  const resultText = extractToolResultText(block);
+  const isResult = Boolean(block && 'kind' in block && block.kind === 'tool-result');
+  const isError = isResult ? (block as DshToolResultNode).isError : false;
 
   const parsedResult = React.useMemo(() => {
     if (!resultText) return null;
@@ -75,6 +72,7 @@ export function NexusToolCard({
           {parsedResult?.forkMode ? (
             <span className="dshn-badge">{String(parsedResult.forkMode)}</span>
           ) : null}
+          {!isResult && <span className="dshn-badge">执行中…</span>}
           {isError && <span className="dshn-badge" style={{ color: '#ef4444' }}>失败</span>}
         </div>
         <div className="dshn-actions">
