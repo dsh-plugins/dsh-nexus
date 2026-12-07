@@ -12,7 +12,7 @@ import {
   PeerMessageBus,
   ProcessLedger,
 } from '../src/core/index.js';
-import { buildNexusToolCatalog } from '../src/mcp/tool-catalog.js';
+import { buildNexusToolCatalog, toLosslessJsonRecord } from '../src/mcp/tool-catalog.js';
 import { extractWritePathsFromToolArgs, jsonSchemaToDshParameterSpec } from '../src/host/index.js';
 import { installCompositeAgentFactory } from '../src/host/composite-factory.js';
 import { ExternalHarnessAgent, getSessionEvents } from '../src/host/external-agent.js';
@@ -817,5 +817,135 @@ describe('DSH 0.2.2 AgentFactory 代理、snapshotEvents、persistence.open 与�
     uninstall();
     await coordinator.dispose();
     messageBus.dispose();
+  });
+
+  it('toLosslessJsonRecord 与 nexus_* 工具返回严格无损 JSON（不含 undefined 属性或 -0）', async () => {
+    const assertStrictLosslessJson = (node: unknown, path = 'root'): void => {
+      if (node === null) return;
+      if (typeof node === 'number') {
+        assert.ok(Number.isFinite(node), `${path} 必须为有限数字`);
+        assert.ok(!Object.is(node, -0), `${path} 不应为 -0`);
+        return;
+      }
+      if (typeof node === 'string' || typeof node === 'boolean') return;
+      if (Array.isArray(node)) {
+        node.forEach((item, idx) => assertStrictLosslessJson(item, `${path}[${idx}]`));
+        return;
+      }
+      assert.equal(typeof node, 'object', `${path} 不应出现 ${typeof node}`);
+      const proto = Object.getPrototypeOf(node);
+      assert.ok(proto === Object.prototype || proto === null, `${path} 必须为 plain object`);
+      for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+        assert.notEqual(v, undefined, `${path}.${k} 不应为 undefined`);
+        assertStrictLosslessJson(v, `${path}.${k}`);
+      }
+    };
+
+    const normalized = toLosslessJsonRecord({
+      ok: true,
+      negZero: -0,
+      omitTop: undefined,
+      nested: { keep: 'yes', drop: undefined },
+      list: [1, undefined, -0],
+    });
+    assertStrictLosslessJson(normalized);
+    assert.deepEqual(normalized, {
+      ok: true,
+      negZero: 0,
+      nested: { keep: 'yes' },
+      list: [1, null, 0],
+    });
+    assert.equal('omitTop' in normalized, false);
+
+    const { coordinator, messageBus } = createTestCoordinator(
+      'lossless-mcp',
+      new Map([['dsh-native', new DshNativeAdapter()]]),
+    );
+
+    const makeMockAgent = (id: string) => ({
+      id,
+      options: {},
+      session: {
+        id,
+        seq: 0,
+        snapshotEvents: () => [],
+        header: { id, cwd: '/tmp' },
+        append: () => ({ seq: 0 }),
+      },
+      inbox: {},
+      status: 'idle' as const,
+      ctx: {} as HostCordisContext,
+      cancel: () => {},
+      whenIdle: async () => {},
+      runMaintenance: async <T>(t: (s: AbortSignal) => Promise<T>) => t(new AbortController().signal),
+      send: () => {},
+      followup: () => {},
+      steer: () => {},
+      inject: () => {},
+    });
+
+    const services: Record<string, unknown> = {
+      agents: {
+        setFactory: () => () => {},
+        async create(opts: Record<string, unknown>) {
+          return { agent: makeMockAgent(String(opts.sessionId)), dispose: async () => {} };
+        },
+        async resume() {
+          throw new Error('unused');
+        },
+        get: () => undefined,
+      },
+      sessions: {
+        prepare: () => ({ id: 'unused', seq: 0, append: () => ({ seq: 0 }) }),
+        enter: () => () => {},
+        announce: () => {},
+        get: () => undefined,
+        list: () => [],
+      },
+    };
+    const fakeLoader = {
+      services: { get: (k: string) => services[k] },
+      patch: { method: () => ({ dispose() {} }) },
+    } as unknown as HostAPI;
+    const uninstall = installCompositeAgentFactory({
+      ctx: { on: () => () => {} } as HostCordisContext,
+      loader: fakeLoader,
+      coordinator,
+      adapters: new Map([['dsh-native', new DshNativeAdapter()]]),
+      log: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+
+    try {
+      const { nexus, initialPeer } = await coordinator.createNexus({
+        name: 'LosslessMesh',
+        cwd: '/tmp',
+        initialPeer: { alias: 'lead', harness: 'dsh-native', role: 'lead' },
+      });
+      const caller = { nexusId: nexus.id, peerId: initialPeer.peerId, alias: initialPeer.alias };
+      const catalog = new Map(buildNexusToolCatalog(coordinator).map((t) => [t.name, t]));
+
+      const peersOut = await catalog.get('nexus_list_peers')!.execute(caller, {});
+      assertStrictLosslessJson(peersOut, 'nexus_list_peers');
+      const peerRow = (peersOut.peers as Array<Record<string, unknown>>)[0];
+      assert.equal('model' in peerRow, false);
+      assert.equal('forkedFromPeerId' in peerRow, false);
+      assert.equal('activeTaskSummary' in peerRow, false);
+
+      const boardTaskOut = await catalog.get('nexus_board')!.execute(caller, {
+        action: 'create_task',
+        title: '验证任务',
+      });
+      assertStrictLosslessJson(boardTaskOut, 'nexus_board.create_task');
+
+      const lockOut = await catalog.get('nexus_board')!.execute(caller, {
+        action: 'acquire_lock',
+        path: 'locked.txt',
+      });
+      assertStrictLosslessJson(lockOut, 'nexus_board.acquire_lock');
+    } finally {
+      uninstall();
+      await coordinator.dispose();
+      messageBus.dispose();
+    }
   });
 });

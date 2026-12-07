@@ -9,6 +9,10 @@ export interface NexusToolSpec {
   execute(caller: CallerIdentity, rawArgs: Record<string, unknown>): Promise<Record<string, unknown>>;
 }
 
+export function toLosslessJsonRecord(value: Record<string, unknown>): Record<string, unknown> {
+  return JSON.parse(JSON.stringify(value)) as Record<string, unknown>;
+}
+
 const HARNESS_SCHEMA = z.enum(['dsh-native', 'codex', 'agy-acp', 'claude-code']);
 const LIFECYCLE_SCHEMA = z.enum(['peer', 'one-shot']);
 const DELIVERY_MODE_SCHEMA = z.enum(['queue', 'steer', 'interrupt']);
@@ -20,7 +24,7 @@ const TASK_STATUS_SCHEMA = z.enum(['open', 'claimed', 'in_review', 'done', 'bloc
  * - 外部 Harness 通过 Caller-Scoped Loopback MCP 网关鉴权后调用同一套实现。
  */
 export function buildNexusToolCatalog(coordinator: NexusCoordinator): NexusToolSpec[] {
-  return [
+  const specs: NexusToolSpec[] = [
     {
       name: 'nexus_list_peers',
       description: '列出当前 Nexus 协同网中的所有平级节点、运行状态、分叉血缘及持有的文件写锁。',
@@ -39,12 +43,12 @@ export function buildNexusToolCatalog(coordinator: NexusCoordinator): NexusToolS
             peerId: p.peerId,
             alias: p.alias,
             harness: p.harness,
-            model: p.model,
+            ...(p.model !== undefined ? { model: p.model } : {}),
             role: p.role,
             lifecycle: p.lifecycle,
-            forkedFromPeerId: p.forkedFromPeerId,
+            ...(p.forkedFromPeerId !== undefined ? { forkedFromPeerId: p.forkedFromPeerId } : {}),
             status: p.status,
-            activeTaskSummary: p.activeTaskSummary,
+            ...(p.activeTaskSummary !== undefined ? { activeTaskSummary: p.activeTaskSummary } : {}),
             heldLocks: snapshot.leases
               .filter((l) => l.ownerPeerId === p.peerId)
               .map((l) => l.normalizedPath),
@@ -348,4 +352,8 @@ export function buildNexusToolCatalog(coordinator: NexusCoordinator): NexusToolS
       },
     },
   ];
+  return specs.map((spec) => ({
+    ...spec,
+    execute: async (caller, rawArgs) => toLosslessJsonRecord(await spec.execute(caller, rawArgs)),
+  }));
 }

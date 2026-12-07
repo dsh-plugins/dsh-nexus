@@ -16,7 +16,7 @@ import {
   CodexAdapter,
   DshNativeAdapter,
 } from '../harness/index.js';
-import { buildNexusToolCatalog, LoopbackMcpServer } from '../mcp/index.js';
+import { buildNexusToolCatalog, LoopbackMcpServer, toLosslessJsonRecord } from '../mcp/index.js';
 import {
   PACKAGE_NAME,
   type HarnessAdapter,
@@ -380,7 +380,7 @@ export async function startNexusHost(ctx: HostCordisContext): Promise<void> {
                 alias: bound.peer.alias,
               };
             }
-            return tool.execute(caller, args);
+            return toLosslessJsonRecord(await tool.execute(caller, args));
           },
         });
         cleanups.push(toolsRegistry.register(def));
