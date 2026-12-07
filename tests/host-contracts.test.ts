@@ -273,8 +273,19 @@ describe('DSH 0.2.2 AgentFactory 代理、snapshotEvents、persistence.open 与�
       ['cold-peer', [{ type: 'turn/start', seq: 0, data: { turn: 2 } }]],
     ]);
 
+    const cordisProxiedAgents = new Proxy(agentRegistry, {
+      get(target, prop, receiver) {
+        if (prop === Symbol.for('cordis.original')) return target;
+        const val = Reflect.get(target, prop, receiver);
+        if (typeof val === 'function') {
+          return (...args: unknown[]) => val.apply(target, args);
+        }
+        return val;
+      },
+    });
+
     const services: Record<string, unknown> = {
-      agents: agentRegistry,
+      agents: cordisProxiedAgents,
       sessions: {
         prepare(id = 's-auto', opts: Record<string, unknown> = {}): DshSessionLike {
           const buf = Array.isArray(opts.seed) ? [...(opts.seed as any[])] : [];
@@ -343,7 +354,11 @@ describe('DSH 0.2.2 AgentFactory 代理、snapshotEvents、persistence.open 与�
       patch: {
         method(target: Record<string, unknown>, key: string, wrapper: (orig: any) => any) {
           const orig = target[key];
-          target[key] = wrapper(orig);
+          const wrapped = wrapper(orig);
+          target[key] = wrapped;
+          if (target[key] !== wrapped) {
+            throw new Error('dshloader.patch: slot is not writable');
+          }
           return {
             dispose() {
               target[key] = orig;
@@ -361,8 +376,10 @@ describe('DSH 0.2.2 AgentFactory 代理、snapshotEvents、persistence.open 与�
       log: { info: () => {}, warn: () => {}, error: () => {} },
     });
 
-    // 验证盒装结构保持 { target }
+    // 验证盒装结构保持 { target }，且通过代理调用 setFactory 能保持动态 this 与复合包装
     assert.ok('target' in agentRegistry.factory);
+    assert.notEqual(agentRegistry.factory.target, baseFactory);
+    cordisProxiedAgents.setFactory(baseFactory);
     assert.notEqual(agentRegistry.factory.target, baseFactory);
 
     // 1. 普通会话透传给 baseFactory

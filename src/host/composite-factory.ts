@@ -379,22 +379,28 @@ export function installCompositeAgentFactory(params: {
     },
   };
 
+  const rawRegistry = (
+    (agents as unknown as Record<symbol, unknown>)[Symbol.for('cordis.original')] ?? agents
+  ) as {
+    setFactory(factory: DshAgentFactoryLike): () => void;
+    factory?: DshAgentFactoryLike | BoxedAgentFactory;
+  };
+
   const patchHandle = loader.patch.method(
-    agents as unknown as { setFactory(factory: DshAgentFactoryLike): () => void },
+    rawRegistry,
     'setFactory',
     (originalSetFactory) => {
-      return (factory: DshAgentFactoryLike) => {
+      return function (this: unknown, factory: DshAgentFactoryLike) {
         if (factory === compositeFactory) {
-          return originalSetFactory.call(agents, factory);
+          return originalSetFactory.call(this, factory);
         }
         baseFactory = factory;
-        return originalSetFactory.call(agents, compositeFactory);
+        return originalSetFactory.call(this, compositeFactory);
       };
     },
     { id: '@dsh-plugin/dsh-nexus:composite-factory', owner: ctx },
   );
 
-  const rawRegistry = agents as unknown as { factory?: DshAgentFactoryLike | BoxedAgentFactory };
   if (rawRegistry.factory) {
     if (isBoxedAgentFactory(rawRegistry.factory)) {
       if (rawRegistry.factory.target !== compositeFactory) {
