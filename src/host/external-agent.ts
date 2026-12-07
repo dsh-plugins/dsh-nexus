@@ -118,10 +118,12 @@ export class ExternalHarnessAgent implements DshAgentLike, PeerRuntimeHost {
     const source = (message.source && typeof message.source === 'object'
       ? (message.source as Record<string, unknown>)
       : {}) as Record<string, unknown>;
+    const kind = typeof source.kind === 'string' ? source.kind : '';
+    const isPluginSource = kind === 'plugin:dsh-nexus' || kind.startsWith('plugin:') || kind === 'plugin';
     const sourceKind: NormalizedPrompt['sourceKind'] =
-      source.kind === 'plugin' && source.form === 'relay'
+      isPluginSource && source.form === 'relay'
         ? 'relay'
-        : source.kind === 'plugin'
+        : isPluginSource
           ? 'system'
           : 'user-rpc';
 

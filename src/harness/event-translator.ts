@@ -56,14 +56,12 @@ export class EventTranslator {
     const source =
       prompt.sourceKind === 'relay'
         ? {
-            kind: 'plugin',
-            plugin: 'dsh-nexus',
+            kind: 'plugin:dsh-nexus',
             form: 'relay',
           }
         : prompt.sourceKind === 'system'
           ? {
-              kind: 'plugin',
-              plugin: 'dsh-nexus',
+              kind: 'plugin:dsh-nexus',
               form: 'notice',
               summary: 'dsh-nexus 系统通知',
             }
@@ -222,8 +220,7 @@ export class EventTranslator {
             role: 'user',
             content: [{ type: 'text', text: event.text }],
             source: {
-              kind: 'plugin',
-              plugin: 'dsh-nexus',
+              kind: 'plugin:dsh-nexus',
               form: 'notice',
               summary: event.summary.slice(0, 120),
             },

@@ -948,4 +948,216 @@ describe('DSH 0.2.2 AgentFactory 代理、snapshotEvents、persistence.open 与�
       messageBus.dispose();
     }
   });
+
+  it('wrapAgentAsPeerHost 与 ExternalHarnessAgent 统一收发 DSH v4 plugin:dsh-nexus 消息来源', async () => {
+    const capturedPrompts: Array<{ text: string; sourceKind: string }> = [];
+    const mockExtAdapter: HarnessAdapter = {
+      id: 'codex',
+      capabilities: {
+        supportsStreaming: false,
+        supportsReasoningStream: false,
+        supportsNativeTools: false,
+        supportsHttpMcp: true,
+        supportsSteerInTurn: false,
+        supportsSessionResume: false,
+        supportsNativeFork: false,
+        subagentBlockerMode: 'cli-flag',
+      },
+      probeAvailability: async () => ({ harness: 'codex', available: true, diagnostics: {} }),
+      listModels: async () => [],
+      openSession: async (spec): Promise<HarnessSession> => ({
+        peerId: spec.peerId,
+        nativeHandle: 'ext-h1',
+        sendPrompt: async (input) => {
+          capturedPrompts.push({ text: input.text, sourceKind: input.sourceKind });
+        },
+        cancelTurn: async () => {},
+        dispose: async () => {},
+      }),
+    };
+
+    const { coordinator, messageBus } = createTestCoordinator(
+      'v4-source-relay',
+      new Map<any, HarnessAdapter>([
+        ['dsh-native', new DshNativeAdapter()],
+        ['codex', mockExtAdapter],
+      ]),
+    );
+
+    const followups: Array<Record<string, unknown>> = [];
+    const steers: Array<Record<string, unknown>> = [];
+    const mockAgents = new Map<string, { status: 'idle' | 'running' }>();
+
+    const makeAgent = (id: string) => {
+      const state = { status: 'idle' as 'idle' | 'running' };
+      const agent = {
+        id,
+        options: {},
+        session: {
+          id,
+          seq: 0,
+          snapshotEvents: () => [],
+          header: { id, cwd: '/tmp' },
+          append: () => ({ seq: 0 }),
+        },
+        inbox: {},
+        get status() {
+          return state.status;
+        },
+        set status(v: 'idle' | 'running') {
+          state.status = v;
+        },
+        ctx: {} as HostCordisContext,
+        cancel: () => {},
+        whenIdle: async () => {},
+        runMaintenance: async <T>(t: (s: AbortSignal) => Promise<T>) => t(new AbortController().signal),
+        send: () => {},
+        followup: (msg: Record<string, unknown>) => {
+          followups.push(msg);
+        },
+        steer: (msg: Record<string, unknown>) => {
+          steers.push(msg);
+        },
+        inject: () => {},
+      };
+      mockAgents.set(id, agent);
+      return agent;
+    };
+
+    const services: Record<string, unknown> = {
+      agents: {
+        setFactory: () => () => {},
+        async create(opts: Record<string, unknown>) {
+          return { agent: makeAgent(String(opts.sessionId)), dispose: async () => {} };
+        },
+        async resume() {
+          throw new Error('unused');
+        },
+        get: (id: string) => mockAgents.get(id),
+      },
+      sessions: {
+        prepare: (id = 's') => ({
+          id,
+          seq: 0,
+          snapshotEvents: () => [],
+          header: { id, cwd: '/tmp' },
+          append: () => ({ seq: 0 }),
+        }),
+        enter: () => () => {},
+        announce: () => {},
+        get: () => undefined,
+        list: () => [],
+      },
+    };
+    const fakeLoader = {
+      services: { get: (k: string) => services[k] },
+      patch: { method: () => ({ dispose() {} }) },
+    } as unknown as HostAPI;
+    const uninstall = installCompositeAgentFactory({
+      ctx: { on: () => () => {} } as HostCordisContext,
+      loader: fakeLoader,
+      coordinator,
+      adapters: new Map<any, HarnessAdapter>([
+        ['dsh-native', new DshNativeAdapter()],
+        ['codex', mockExtAdapter],
+      ]),
+      log: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+
+    let extAgent: ExternalHarnessAgent | undefined;
+    try {
+      const { nexus, initialPeer: lead } = await coordinator.createNexus({
+        name: 'V4SourceMesh',
+        cwd: '/tmp',
+        initialPeer: { alias: 'lead', harness: 'dsh-native', role: 'lead' },
+      });
+      const worker = await coordinator.spawnPeer(undefined, nexus.id, {
+        alias: 'worker',
+        harness: 'dsh-native',
+        role: 'worker',
+      });
+
+      const workerCaller = { nexusId: nexus.id, peerId: worker.peerId, alias: worker.alias };
+      await coordinator.sendMessage(workerCaller, {
+        to: lead.peerId,
+        message: '队列中继消息',
+        mode: 'queue',
+      });
+      const qDeadline = Date.now() + 1000;
+      while (followups.length === 0 && Date.now() < qDeadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.equal(followups.length, 1);
+      const qSrc = followups[0].source as Record<string, unknown>;
+      assert.deepEqual(qSrc, { kind: 'plugin:dsh-nexus', form: 'relay' });
+      assert.equal('plugin' in qSrc, false);
+
+      mockAgents.get(lead.peerId)!.status = 'running';
+      coordinator.reportNativePeerStatus(lead.peerId, 'running');
+      await coordinator.sendMessage(workerCaller, {
+        to: lead.peerId,
+        message: '转向中继消息',
+        mode: 'steer',
+      });
+      assert.equal(steers.length, 1);
+      const sSrc = steers[0].source as Record<string, unknown>;
+      assert.deepEqual(sSrc, { kind: 'plugin:dsh-nexus', form: 'relay' });
+      assert.equal('plugin' in sSrc, false);
+
+      const extBuf: Array<{ type: string; seq: number; data: Record<string, unknown> }> = [];
+      extAgent = new ExternalHarnessAgent(
+        {} as HostCordisContext,
+        fakeLoader,
+        coordinator,
+        mockExtAdapter,
+        nexus,
+        worker,
+        {
+          id: 'ext-v4-peer',
+          get seq() {
+            return extBuf.length;
+          },
+          snapshotEvents: () => extBuf,
+          header: { id: 'ext-v4-peer', cwd: '/tmp' },
+          append(type, data) {
+            const seq = extBuf.length;
+            extBuf.push({ type, seq, data });
+            return { seq };
+          },
+        },
+        {},
+      );
+
+      extAgent.send(
+        {
+          content: [{ type: 'text', text: 'relay-text' }],
+          source: { kind: 'plugin:dsh-nexus', form: 'relay' },
+        },
+        'next-turn',
+        true,
+      );
+      extAgent.send(
+        {
+          content: [{ type: 'text', text: 'notice-text' }],
+          source: { kind: 'plugin:dsh-nexus', form: 'notice', summary: '系统提示' },
+        },
+        'next-turn',
+        true,
+      );
+
+      const extDeadline = Date.now() + 2000;
+      while (capturedPrompts.length < 2 && Date.now() < extDeadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      await extAgent.whenIdle();
+      assert.equal(capturedPrompts.length, 2);
+      assert.equal(capturedPrompts[0].sourceKind, 'relay');
+      assert.equal(capturedPrompts[1].sourceKind, 'system');
+    } finally {
+      await extAgent?.dispose().catch(() => {});
+      uninstall();
+      await coordinator.dispose();
+      messageBus.dispose();
+    }
+  });
 });

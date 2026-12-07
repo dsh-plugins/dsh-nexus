@@ -190,4 +190,53 @@ describe('Token 口径规整、Fork 前缀截断与事件翻译', () => {
     const reqCtx = logged.find((e) => e.type === 'request/context');
     assert.equal(reqCtx?.data.provider, 'claude-code');
   });
+
+  it('EventTranslator 与 notice 事件使用 DSH v4 plugin:dsh-nexus source 且不含 retired plugin 字段', () => {
+    const logged: Array<{ type: string; seq: number; data: Record<string, unknown> }> = [];
+    const translator = new EventTranslator(
+      {
+        id: 'peer-v4-src',
+        get seq() {
+          return logged.length;
+        },
+        append(type, data) {
+          const seq = logged.length;
+          logged.push({ type, seq, data });
+          return { seq };
+        },
+      },
+      'codex',
+      'gpt-5',
+    );
+
+    translator.beginUserTurn({ text: '来自 lead 的中继任务', sourceKind: 'relay' });
+    translator.applyEvent({ type: 'notice', summary: '文件租约提醒', text: 'locked.txt 已锁定' });
+    translator.applyEvent({ type: 'turn-completed', status: 'completed', answerText: '收到' });
+
+    translator.beginUserTurn({ text: '系统警告', sourceKind: 'system' });
+    translator.applyEvent({ type: 'turn-completed', status: 'completed', answerText: '明白' });
+
+    const userMsgs = logged.filter((e) => e.type === 'user/message');
+    assert.equal(userMsgs.length, 3);
+
+    const relaySrc = userMsgs[0].data.source as Record<string, unknown>;
+    assert.deepEqual(relaySrc, { kind: 'plugin:dsh-nexus', form: 'relay' });
+    assert.equal('plugin' in relaySrc, false);
+
+    const noticeSrc = userMsgs[1].data.source as Record<string, unknown>;
+    assert.deepEqual(noticeSrc, {
+      kind: 'plugin:dsh-nexus',
+      form: 'notice',
+      summary: '文件租约提醒',
+    });
+    assert.equal('plugin' in noticeSrc, false);
+
+    const systemSrc = userMsgs[2].data.source as Record<string, unknown>;
+    assert.deepEqual(systemSrc, {
+      kind: 'plugin:dsh-nexus',
+      form: 'notice',
+      summary: 'dsh-nexus 系统通知',
+    });
+    assert.equal('plugin' in systemSrc, false);
+  });
 });

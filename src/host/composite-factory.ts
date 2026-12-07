@@ -577,9 +577,9 @@ function wrapAgentAsPeerHost(agent: DshAgentLike, handle?: DshAgentHandle): Peer
         content: [{ type: 'text', text: input.text }],
         source:
           input.sourceKind === 'relay'
-            ? { kind: 'plugin', plugin: 'dsh-nexus', form: 'relay' }
+            ? { kind: 'plugin:dsh-nexus', form: 'relay' }
             : input.sourceKind === 'system'
-              ? { kind: 'plugin', plugin: 'dsh-nexus', form: 'notice', summary: 'dsh-nexus 系统通知' }
+              ? { kind: 'plugin:dsh-nexus', form: 'notice', summary: 'dsh-nexus 系统通知' }
               : { kind: 'user' },
       });
     },
@@ -591,8 +591,10 @@ function wrapAgentAsPeerHost(agent: DshAgentLike, handle?: DshAgentHandle): Peer
         content: [{ type: 'text', text: input.text }],
         source:
           input.sourceKind === 'relay'
-            ? { kind: 'plugin', plugin: 'dsh-nexus', form: 'relay' }
-            : { kind: 'user' },
+            ? { kind: 'plugin:dsh-nexus', form: 'relay' }
+            : input.sourceKind === 'system'
+              ? { kind: 'plugin:dsh-nexus', form: 'notice', summary: 'dsh-nexus 系统通知' }
+              : { kind: 'user' },
       });
       return 'accepted';
     },
