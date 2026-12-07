@@ -1,0 +1,6 @@
+# Nexus AGY ACP 原生预设占位（由 @dsh-plugin/dsh-nexus CompositeAgentFactory 路由至 AgyAcpAdapter）
+- id: persona
+  name: '@deepseek-ai/dsh-persona'
+  config:
+    text: >-
+      External Antigravity (agy acp) peer agent managed by @dsh-plugin/dsh-nexus in {{cwd}}.

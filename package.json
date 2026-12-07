@@ -1,0 +1,98 @@
+{
+  "name": "@dsh-plugin/dsh-nexus",
+  "version": "0.1.0",
+  "description": "DSH 平级网状多 Agent 编排器：以原生运行时协同驱动 DeepSeek、Codex、Antigravity 与 Claude Code，统一调度与分叉并在原生对话中完整呈现。",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dsh-plugins/dsh-nexus.git"
+  },
+  "homepage": "https://github.com/dsh-plugins/dsh-nexus#readme",
+  "bugs": {
+    "url": "https://github.com/dsh-plugins/dsh-nexus/issues"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "dsh",
+    "deepseek-harness",
+    "dsh-bundle",
+    "multi-agent",
+    "nexus",
+    "codex",
+    "claude-code",
+    "antigravity",
+    "mcp"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "packageManager": "pnpm@11.17.0",
+  "main": "./lib/index.js",
+  "types": "./lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./client": "./lib/client.js",
+    "./loader-check": "./loader-check.mjs",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "presets",
+    "locale",
+    "icon.svg",
+    "loader-check.mjs",
+    "cordis.patch.yml",
+    "README.md",
+    "README.zh_CN.md",
+    "LICENSE",
+    "docs"
+  ],
+  "scripts": {
+    "clean": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('lib', { recursive: true, force: true });\"",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.client.json --noEmit",
+    "build": "pnpm clean && tsc -p tsconfig.json && tsdown --config tsdown.config.ts",
+    "test": "tsx --test tests/*.test.ts",
+    "check": "pnpm typecheck && pnpm test && pnpm build"
+  },
+  "engines": {
+    "node": ">=24.9.0",
+    "dsh": ">=0.2.2-rc.1 <0.3.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@dsh-plugin/dsh-loader"
+      ]
+    }
+  },
+  "peerDependencies": {
+    "@dsh-plugin/dsh-loader": "^2.0.0-0"
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "0.3.337",
+    "@openai/codex": "0.174.0",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@dsh-plugin/dsh-loader": "2.0.0-dev.45752173879",
+    "@types/node": "^24.10.1",
+    "@types/react": "^18.3.31",
+    "@types/react-dom": "^18.3.7",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "tsdown": "^0.22.14",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.3"
+  },
+  "icon": "./icon.svg"
+}

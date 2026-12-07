@@ -1,0 +1,327 @@
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import type { HostAPI } from '@dsh-plugin/dsh-loader';
+import { defineConfig } from '@dsh-plugin/dsh-loader/config';
+import {
+  AtomicJsonStore,
+  DeadlockDetector,
+  FileLeaseManager,
+  NexusCoordinator,
+  PeerMessageBus,
+  ProcessLedger,
+} from '../core/index.js';
+import {
+  AgyAcpAdapter,
+  ClaudeCodeAdapter,
+  CodexAdapter,
+  DshNativeAdapter,
+} from '../harness/index.js';
+import { buildNexusToolCatalog, LoopbackMcpServer } from '../mcp/index.js';
+import {
+  PACKAGE_NAME,
+  type HarnessAdapter,
+  type HarnessId,
+  type PluginRuntimeConfig,
+} from '../protocol/types.js';
+import { installCompositeAgentFactory } from './composite-factory.js';
+import type { DshToolsRegistryLike, HostCordisContext } from './dsh-types.js';
+import { registerNexusHttp } from './http.js';
+import { registerNexusPresets } from './presets.js';
+import { registerNexusProjection } from './projection.js';
+
+const WRITE_TOOL_NAMES = new Set([
+  'write_file',
+  'edit_file',
+  'str_replace_editor',
+  'apply_patch',
+  'create_file',
+]);
+
+function resolveDshHome(): string {
+  const envHome = process.env.DSH_HOME;
+  if (!envHome) return join(homedir(), '.dsh');
+  return resolve(envHome.replace(/^~(?=[\\/]|$)/, homedir()));
+}
+
+export async function startNexusHost(ctx: HostCordisContext): Promise<void> {
+  const loader = (ctx.dshLoader ?? ctx.get('dshLoader')) as HostAPI;
+  if (!loader) {
+    throw new Error('dsh-nexus 需要先启用 @dsh-plugin/dsh-loader。');
+  }
+
+  // 插件根 apply(ctx) 本身持有插件根级 Fiber；所有长生命周期资源和 effect 均注册在其上。
+  const rootCtx = ctx;
+  const log = {
+    info: (msg: string) => {
+      if (rootCtx.logger?.info) rootCtx.logger.info(`[dsh-nexus] ${msg}`);
+      else console.info(`[dsh-nexus] ${msg}`);
+    },
+    warn: (msg: string) => {
+      if (rootCtx.logger?.warn) rootCtx.logger.warn(`[dsh-nexus] ${msg}`);
+      else console.warn(`[dsh-nexus] ${msg}`);
+    },
+    error: (msg: string, err?: unknown) => {
+      if (rootCtx.logger?.error) rootCtx.logger.error(`[dsh-nexus] ${msg}`, err);
+      else console.error(`[dsh-nexus] ${msg}`, err);
+    },
+  };
+
+  const configHandle = await loader.config.register<PluginRuntimeConfig>(
+    rootCtx,
+    defineConfig({
+      id: 'dsh-nexus',
+      packageName: PACKAGE_NAME,
+      title: 'Nexus 多智能体协同网',
+      description: '配置平级网状协同配额、内存写锁 TTL、静默合批窗口与外部 Harness 驱动参数。',
+      fields: [
+        { type: 'number', key: 'maxPeers', label: '单 Nexus 最大节点数', default: 8, min: 2, max: 32 },
+        { type: 'number', key: 'defaultLeaseTtlSec', label: '文件写锁默认租约（秒）', default: 600, min: 30, max: 3600 },
+        { type: 'number', key: 'quietWindowMs', label: '消息合批静默窗（毫秒）', default: 2000, min: 0, max: 10000 },
+        { type: 'number', key: 'maxCollectingMs', label: '合批最长等待上限（毫秒）', default: 10000, min: 500, max: 30000 },
+        {
+          type: 'select',
+          key: 'canClosePeersPolicy',
+          label: '允许关闭节点权限',
+          default: 'human-only',
+          options: [
+            { value: 'human-only', label: '仅人类可关闭节点 (human-only)' },
+            { value: 'any-peer', label: '任意平级节点可关闭 (any-peer)' },
+          ],
+        },
+        { type: 'text', key: 'codexBin', label: 'Codex 可执行文件覆盖（留空使用内置包）', default: '' },
+        { type: 'text', key: 'agyBin', label: 'AGY 可执行文件覆盖（留空使用 PATH 中的 agy）', default: '' },
+        {
+          type: 'textarea',
+          key: 'agyEnvJson',
+          label: 'AGY 额外环境变量 JSON（用于消除 SSH/桌面登录态差异）',
+          default: '',
+        },
+        {
+          type: 'select',
+          key: 'claudePermissionMode',
+          label: 'Claude Code 权限模式',
+          default: 'default',
+          options: [
+            { value: 'default', label: 'default（每次高危操作弹窗审批）' },
+            { value: 'acceptEdits', label: 'acceptEdits（自动放行文件编辑）' },
+            { value: 'dontAsk', label: 'dontAsk（严格非交互）' },
+            { value: 'bypassPermissions', label: 'bypassPermissions（全放行）' },
+          ],
+        },
+      ],
+    }),
+  );
+
+  const getConfig = (): PluginRuntimeConfig => configHandle.get().value;
+  const dshHome = resolveDshHome();
+  const dataDir = join(dshHome, 'data', 'dsh-nexus');
+  const store = new AtomicJsonStore(dataDir, (msg, err) => log.error(msg, err));
+  const leaseManager = new FileLeaseManager();
+  const deadlockDetector = new DeadlockDetector();
+  const processLedger = new ProcessLedger(store, log);
+
+  const adapters = new Map<HarnessId, HarnessAdapter>();
+  adapters.set(
+    'dsh-native',
+    new DshNativeAdapter(async () => {
+      const llm = loader.services.get('llm') as { listModels?(): Array<{ id: string; name?: string }> } | undefined;
+      const list = llm?.listModels?.() ?? [];
+      return list.length > 0
+        ? list.map((m) => ({ id: m.id, name: m.name ?? m.id }))
+        : [
+            { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+            { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' },
+          ];
+    }),
+  );
+  adapters.set(
+    'codex',
+    new CodexAdapter({
+      processLedger,
+      getExecutableOverride: () => getConfig().codexBin,
+      log,
+    }),
+  );
+  adapters.set(
+    'agy-acp',
+    new AgyAcpAdapter({
+      processLedger,
+      managedStateDir: dataDir,
+      getExecutableOverride: () => getConfig().agyBin,
+      getEnvOverride: () => {
+        const raw = getConfig().agyEnvJson?.trim();
+        if (!raw) return undefined;
+        try {
+          return JSON.parse(raw) as Record<string, string>;
+        } catch (error) {
+          log.warn(`agyEnvJson 解析失败，将忽略覆写：${String(error)}`);
+          return undefined;
+        }
+      },
+      log,
+    }),
+  );
+  adapters.set(
+    'claude-code',
+    new ClaudeCodeAdapter({
+      processLedger,
+      leaseManager,
+      getPermissionMode: () => getConfig().claudePermissionMode,
+      log,
+    }),
+  );
+
+  let coordinator!: NexusCoordinator;
+  const messageBus = new PeerMessageBus({
+    quietWindowMs: getConfig().quietWindowMs,
+    maxCollectingMs: getConfig().maxCollectingMs,
+    onDelivered: (fromPeerId, toPeerId, msgId, preview) => {
+      coordinator.onMessageDelivered(fromPeerId, toPeerId, msgId, preview);
+    },
+    onError: (peerId, err) => {
+      log.error(`消息总线投递至节点 ${peerId} 失败`, err);
+    },
+  });
+
+  // 配置变更时同步更新消息总线的合批时间窗。
+  const unwatchConfig = (configHandle as unknown as {
+    watch?: (listener: (snapshot: { value: PluginRuntimeConfig }) => void) => () => void;
+  }).watch?.((snapshot) => {
+    messageBus.updateTiming(snapshot.value.quietWindowMs, snapshot.value.maxCollectingMs);
+  });
+
+  let mcpServer!: LoopbackMcpServer;
+  coordinator = new NexusCoordinator({
+    store,
+    leaseManager,
+    deadlockDetector,
+    messageBus,
+    processLedger,
+    adapters,
+    getConfig,
+    mcpEndpointBase: () => ({
+      url: mcpServer.baseUrl,
+      leaseCheckUrl: mcpServer.leaseCheckUrl,
+    }),
+    log,
+  });
+
+  const toolCatalog = buildNexusToolCatalog(coordinator);
+  mcpServer = new LoopbackMcpServer(coordinator, leaseManager, toolCatalog, log);
+  await mcpServer.start();
+
+  // 初始化阶段任何后续步骤失败都必须回收已打开的端口、定时器与局部注册，防止泄漏。
+  const cleanups: Array<() => void | Promise<void>> = [
+    () => unwatchConfig?.(),
+    () => coordinator.dispose(),
+    () => mcpServer.stop(),
+  ];
+
+  try {
+    await coordinator.initialize();
+
+    // 全部宿主服务经 loader.services.get(...) 读取，避免绕过 inject 触发 Cordis 严格注入检查。
+    const toolsRegistry = loader.services.get('tools') as DshToolsRegistryLike | undefined;
+    if (toolsRegistry?.register && loader.dsh?.tools?.defineTool) {
+      for (const tool of toolCatalog) {
+        const def = loader.dsh.tools.defineTool({
+          name: tool.name,
+          description: tool.description,
+          parameters: tool.inputSchema,
+          execute: async (
+            args: Record<string, unknown>,
+            exec: { agent?: { id?: string; session?: { header?: { cwd?: string } }; options?: { model?: string } } },
+          ) => {
+            const agentId = exec?.agent?.id;
+            if (!agentId) {
+              throw new Error(`工具 ${tool.name} 仅可在活动 Agent 会话内调用。`);
+            }
+            let caller = coordinator.resolveCallerByPeerId(agentId);
+            if (!caller) {
+              const bound = await coordinator.ensureSessionBoundToNexus({
+                sessionId: agentId,
+                alias: `dsh-${agentId.slice(-4)}`,
+                harness: 'dsh-native',
+                cwd: exec.agent?.session?.header?.cwd ?? process.cwd(),
+                model: exec.agent?.options?.model,
+              });
+              caller = {
+                nexusId: bound.nexus.id,
+                peerId: bound.peer.peerId,
+                alias: bound.peer.alias,
+              };
+            }
+            return tool.execute(caller, args);
+          },
+        });
+        cleanups.push(toolsRegistry.register(def));
+      }
+    }
+
+    const writeGateDisposer = loader.registry.tools.patchAll(
+      (def) => {
+        if (!def.name || !WRITE_TOOL_NAMES.has(def.name) || typeof def.execute !== 'function') {
+          return;
+        }
+        const originalExecute = def.execute;
+        def.execute = async (args: Record<string, unknown>, exec: unknown) => {
+          const agentId = (exec as { agent?: { id?: string } })?.agent?.id;
+          if (agentId) {
+            const found = coordinator.findPeerBySessionId(agentId);
+            if (found && found.nexus.peers.filter((p) => p.status !== 'closed').length > 1) {
+              const targetPath =
+                typeof args.path === 'string'
+                  ? args.path
+                  : typeof args.filePath === 'string'
+                    ? args.filePath
+                    : typeof args.TargetFile === 'string'
+                      ? args.TargetFile
+                      : undefined;
+              if (targetPath) {
+                const check = leaseManager.checkWriteAccess(
+                  found.nexus.id,
+                  found.nexus.cwd,
+                  found.peer.peerId,
+                  targetPath,
+                  true,
+                );
+                if (!check.allowed) {
+                  throw new Error(check.reason);
+                }
+              }
+            }
+          }
+          return originalExecute(args, exec);
+        };
+      },
+      { id: `${PACKAGE_NAME}:write-lease-gate` },
+    );
+    cleanups.push(writeGateDisposer);
+
+    cleanups.push(
+      installCompositeAgentFactory({
+        ctx: rootCtx,
+        loader,
+        coordinator,
+        adapters,
+        log,
+      }),
+    );
+    cleanups.push(await registerNexusPresets(loader, dshHome, log));
+    cleanups.push(registerNexusProjection(loader));
+    cleanups.push(registerNexusHttp(loader, coordinator, log));
+  } catch (error) {
+    for (const cleanup of [...cleanups].reverse()) {
+      await Promise.resolve(cleanup()).catch((err) => log.error('初始化回滚清理失败', err));
+    }
+    throw error;
+  }
+
+  rootCtx.effect(() => {
+    return async () => {
+      for (const cleanup of [...cleanups].reverse()) {
+        await Promise.resolve(cleanup()).catch((err) => log.error('卸载清理失败', err));
+      }
+    };
+  }, 'dsh-nexus:lifecycle');
+}
