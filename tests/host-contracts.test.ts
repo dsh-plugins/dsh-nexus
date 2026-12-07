@@ -19,7 +19,12 @@ import { ExternalHarnessAgent, getSessionEvents } from '../src/host/external-age
 import { registerNexusHttp } from '../src/host/http.js';
 import { registerNexusPresets } from '../src/host/presets.js';
 import { registerNexusProjection } from '../src/host/projection.js';
-import type { DshAgentFactoryLike, DshSessionLike, HostCordisContext } from '../src/host/dsh-types.js';
+import type {
+  DshAgentFactoryLike,
+  DshSessionDataLike,
+  DshSessionLike,
+  HostCordisContext,
+} from '../src/host/dsh-types.js';
 import { DshNativeAdapter } from '../src/harness/dsh-native-adapter.js';
 import type { HarnessAdapter, HarnessSession } from '../src/protocol/types.js';
 
@@ -1158,6 +1163,369 @@ describe('DSH 0.2.2 AgentFactory 代理、snapshotEvents、persistence.open 与�
       assert.equal(capturedPrompts[1].sourceKind, 'system');
     } finally {
       await extAgent?.dispose().catch(() => {});
+      uninstall();
+      await coordinator.dispose();
+      messageBus.dispose();
+    }
+  });
+
+  it('registerNexusHttp 在 DSH 0.2.3+ 优先信任第 3 参数 PeerScope 并绕过 connection.admit 严格注入检查', async () => {
+    const { coordinator, messageBus } = createTestCoordinator('dshn-http-023-peer');
+    let admitCalls = 0;
+    let routeHandler: ((req: any, res: any, peer?: any) => void) | undefined;
+
+    const fakeLoader = {
+      services: {
+        get: (key: string) =>
+          key === 'connection'
+            ? {
+                admit() {
+                  admitCalls += 1;
+                  throw new Error('cannot get property "connection.authentication" without inject');
+                },
+              }
+            : undefined,
+      },
+      web: {
+        register(_prefix: string, handler: (req: any, res: any, peer?: any) => void) {
+          routeHandler = handler;
+          return () => {};
+        },
+      },
+    } as unknown as HostAPI;
+
+    const disposeHttp = registerNexusHttp(fakeLoader, coordinator, { error: () => {} });
+    assert.ok(routeHandler);
+
+    const invokeGet = async (
+      urlPath: string,
+      peer?: { principal?: { kind?: string }; signal?: AbortSignal },
+      extraHeaders: Record<string, string> = {},
+    ) => {
+      const req = Object.assign(new EventEmitter(), {
+        method: 'GET',
+        url: urlPath,
+        headers: { host: '127.0.0.1:3080', ...extraHeaders },
+        [Symbol.asyncIterator]: async function* () {},
+      });
+      return new Promise<{ status: number; body: any }>((resolve) => {
+        let status = 200;
+        const res = {
+          destroyed: false,
+          writableEnded: false,
+          writeHead(code: number) {
+            status = code;
+          },
+          end(chunk?: string) {
+            this.writableEnded = true;
+            resolve({ status, body: chunk ? JSON.parse(chunk) : null });
+          },
+        };
+        routeHandler!(req, res, peer);
+      });
+    };
+
+    try {
+      const validAc = new AbortController();
+      const ok = await invokeGet('/_dsh/dsh-nexus/nexuses', {
+        principal: { kind: 'owner' },
+        signal: validAc.signal,
+      });
+      assert.equal(ok.status, 200);
+      assert.deepEqual(ok.body.nexuses, []);
+      assert.equal(admitCalls, 0);
+
+      const abortedAc = new AbortController();
+      abortedAc.abort();
+      const aborted = await invokeGet('/_dsh/dsh-nexus/nexuses', {
+        principal: { kind: 'owner' },
+        signal: abortedAc.signal,
+      });
+      assert.equal(aborted.status, 401);
+
+      const guest = await invokeGet('/_dsh/dsh-nexus/nexuses', {
+        principal: { kind: 'guest' },
+        signal: validAc.signal,
+      });
+      assert.equal(guest.status, 403);
+
+      const missingCtx = await invokeGet('/_dsh/dsh-nexus/nexuses', {});
+      assert.equal(missingCtx.status, 503);
+
+      const badOrigin = await invokeGet(
+        '/_dsh/dsh-nexus/nexuses',
+        { principal: { kind: 'owner' }, signal: validAc.signal },
+        { origin: 'not a valid origin url' },
+      );
+      assert.equal(badOrigin.status, 403);
+      assert.equal(admitCalls, 0);
+    } finally {
+      disposeHttp();
+      await coordinator.dispose();
+      messageBus.dispose();
+    }
+  });
+
+  it('installCompositeAgentFactory 兼容 DSH 0.2.3+ sessionData + prepare(data, { mode }) + createFromData', async () => {
+    const callOrder: string[] = [];
+    const baseCalls: string[] = [];
+    const liveSessions = new Map<string, DshSessionLike>();
+    const liveAgents = new Map<string, any>();
+
+    const mockAdapter: HarnessAdapter = {
+      id: 'codex',
+      displayName: 'Mock Codex',
+      capabilities: {
+        supportsNativeFork: false,
+        supportsSteer: true,
+        supportsAttach: true,
+        supportsTranscriptSummary: true,
+      },
+      async probeAvailability() {
+        return { harness: 'codex', available: true };
+      },
+      async openSession(): Promise<HarnessSession> {
+        return {
+          harness: 'codex',
+          async sendPrompt() {},
+          async cancelTurn() {},
+          async dispose() {},
+        };
+      },
+    };
+
+    const { coordinator, messageBus } = createTestCoordinator(
+      'dshn-factory-023',
+      new Map<any, HarnessAdapter>([['codex', mockAdapter]]),
+    );
+
+    const makeMockData = (
+      id: string,
+      agentPreset: string,
+      initialEvents: Array<{ type: string; seq: number; data: Record<string, unknown> }> = [],
+    ): DshSessionDataLike => ({
+      header: { id, cwd: '/tmp', agentPreset },
+      inheritedEventCount: 0,
+      snapshotEvents: () => [...initialEvents],
+      async flush() {
+        callOrder.push(`data.flush:${id}`);
+      },
+      async close() {
+        callOrder.push(`data.close:${id}`);
+      },
+    });
+
+    const storedData = new Map<string, { header: { id: string; cwd?: string; agentPreset?: string }; events: any[] }>([
+      ['native-023-1', { header: { id: 'native-023-1', cwd: '/tmp', agentPreset: 'nexus-dsh' }, events: [] }],
+      [
+        'peer-023-ext1',
+        {
+          header: { id: 'peer-023-ext1', cwd: '/tmp', agentPreset: 'nexus-codex' },
+          events: [{ type: 'turn/end', seq: 0, data: { turn: 1 } }],
+        },
+      ],
+    ]);
+
+    const baseFactory: DshAgentFactoryLike = {
+      async createAgent(_ownerCtx, opts) {
+        baseCalls.push(`base.createAgent:${String(opts.sessionId)}`);
+        return { agent: { id: String(opts.sessionId) } as any, dispose: async () => {} };
+      },
+      async resume(_ownerCtx, opts) {
+        baseCalls.push(`base.resume:${String(opts.resumeSessionId)}`);
+        return { agent: { id: String(opts.resumeSessionId) } as any, dispose: async () => {} };
+      },
+      async createFromData(_ownerCtx, data, opts) {
+        baseCalls.push(`base.createFromData:${data.header.id}:${String(opts.mode)}`);
+        return { agent: { id: data.header.id } as any, dispose: async () => {} };
+      },
+    };
+
+    const rawAgentsRegistry = {
+      factory: { target: baseFactory } as { target: DshAgentFactoryLike },
+      setFactory(f: DshAgentFactoryLike) {
+        this.factory = { target: f };
+        return () => {};
+      },
+      async create() {
+        throw new Error('not needed');
+      },
+      async resume() {
+        throw new Error('not needed');
+      },
+      enter(a: any) {
+        callOrder.push(`agents.enter:${a.id}`);
+        liveAgents.set(a.id, a);
+        return () => liveAgents.delete(a.id);
+      },
+      async announce(a: any, source?: string) {
+        callOrder.push(`agents.announce:${a.id}:${source ?? 'none'}`);
+      },
+      get: (id: string) => liveAgents.get(id),
+      list: () => [...liveAgents.values()],
+      withInitiator: (_a: any, op: () => any) => op(),
+    };
+
+    const services: Record<string, unknown> = {
+      agents: rawAgentsRegistry,
+      sessions: {
+        prepare(dataOrId: DshSessionDataLike | string, opts: { mode?: 'create' | 'restore' } = {}): DshSessionLike {
+          assert.equal(typeof dataOrId, 'object', '0.2.3 sessions.prepare 必须收到 SessionData 对象而非字符串 id');
+          const data = dataOrId as DshSessionDataLike;
+          callOrder.push(`sessions.prepare:${opts.mode}:${data.header.id}`);
+          const buf = [...(data.snapshotEvents?.() ?? [])];
+          return {
+            id: data.header.id,
+            get seq() {
+              return buf.length;
+            },
+            snapshotEvents: () => buf,
+            inheritedEventCount: data.inheritedEventCount ?? 0,
+            header: data.header,
+            append(type, payload) {
+              const seq = buf.length;
+              buf.push({ type, seq, data: payload });
+              return { seq };
+            },
+          };
+        },
+        enter(s: DshSessionLike) {
+          callOrder.push(`sessions.enter:${s.id}`);
+          liveSessions.set(s.id, s);
+          return () => liveSessions.delete(s.id);
+        },
+        announce(s: DshSessionLike) {
+          callOrder.push(`sessions.announce:${s.id}`);
+        },
+        flush: async () => true,
+        get: (id: string) => liveSessions.get(id),
+        list: () => [...liveSessions.values()],
+      },
+      sessionData: {
+        async create(headerOrId: string | Record<string, unknown>, metaOrOpts?: Record<string, unknown>) {
+          const id = typeof headerOrId === 'string' ? headerOrId : String(headerOrId.id);
+          const meta = typeof headerOrId === 'string' ? (metaOrOpts ?? {}) : headerOrId;
+          const preset = String(meta.agentPreset ?? 'nexus-codex');
+          callOrder.push(`sessionData.create:${id}`);
+          storedData.set(id, { header: { id, cwd: '/tmp', agentPreset: preset }, events: [] });
+          return makeMockData(id, preset);
+        },
+        async open(id: string, opts: { mode: 'read' | 'write' }) {
+          callOrder.push(`sessionData.open:${opts.mode}:${id}`);
+          const entry = storedData.get(id) ?? {
+            header: { id, cwd: '/tmp', agentPreset: 'nexus-codex' },
+            events: [],
+          };
+          return makeMockData(id, entry.header.agentPreset ?? 'nexus-codex', entry.events);
+        },
+      },
+    };
+
+    const fakeLoader = {
+      services: { get: (k: string) => services[k] },
+      patch: {
+        method() {
+          return { dispose() {} };
+        },
+      },
+    } as unknown as HostAPI;
+
+    const mockCtx = {
+      on() {
+        return () => {};
+      },
+    } as unknown as HostCordisContext;
+
+    const uninstall = installCompositeAgentFactory({
+      ctx: mockCtx,
+      loader: fakeLoader,
+      coordinator,
+      adapters: new Map<any, HarnessAdapter>([['codex', mockAdapter]]),
+      log: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+
+    try {
+      const activeFactory = rawAgentsRegistry.factory.target;
+
+      // 1. 外部 Harness createAgent：验证 sessionData.create -> prepare(data, create) -> flush -> enter
+      const createdHandle = await activeFactory.createAgent(mockCtx, {
+        sessionId: 'peer-023-ext1',
+        meta: { cwd: '/tmp', agentPreset: 'nexus-codex' },
+        agentOptions: { model: 'gpt-5.4' },
+      });
+      assert.deepEqual(callOrder, [
+        'sessionData.create:peer-023-ext1',
+        'sessions.prepare:create:peer-023-ext1',
+        'data.flush:peer-023-ext1',
+        'sessions.enter:peer-023-ext1',
+        'sessions.announce:peer-023-ext1',
+        'agents.enter:peer-023-ext1',
+        'agents.announce:peer-023-ext1:startup',
+      ]);
+      await createdHandle.dispose();
+      assert.ok(callOrder.includes('data.close:peer-023-ext1'));
+
+      // 2. 外部 Harness resume：验证 sessionData.open(write) -> prepare(data, restore) -> flush -> enter
+      callOrder.length = 0;
+      const resumedExt = await activeFactory.resume(mockCtx, {
+        resumeSessionId: 'peer-023-ext1',
+        agentOptions: { model: 'gpt-5.4' },
+      });
+      assert.deepEqual(callOrder, [
+        'sessionData.open:write:peer-023-ext1',
+        'sessions.prepare:restore:peer-023-ext1',
+        'data.flush:peer-023-ext1',
+        'sessions.enter:peer-023-ext1',
+        'sessions.announce:peer-023-ext1',
+        'agents.enter:peer-023-ext1',
+        'agents.announce:peer-023-ext1:resume',
+      ]);
+      await resumedExt.dispose();
+
+      // 3. 原生会话 resume：验证打开识别 header 后先 close data 再委托给 baseFactory.resume
+      callOrder.length = 0;
+      await activeFactory.resume(mockCtx, { resumeSessionId: 'native-023-1' });
+      assert.deepEqual(callOrder, [
+        'sessionData.open:write:native-023-1',
+        'data.close:native-023-1',
+      ]);
+      assert.ok(baseCalls.includes('base.resume:native-023-1'));
+
+      // 4. createFromData：原生委派给 baseFactory.createFromData，外部由 initializeExternalFromData 接管
+      assert.ok(activeFactory.createFromData);
+      await activeFactory.createFromData(mockCtx, makeMockData('native-fork-023', 'nexus-dsh'), { mode: 'create' });
+      assert.ok(baseCalls.includes('base.createFromData:native-fork-023:create'));
+
+      callOrder.length = 0;
+      const extFromData = await activeFactory.createFromData(
+        mockCtx,
+        makeMockData('ext-fork-023', 'nexus-codex'),
+        { mode: 'create' },
+      );
+      assert.deepEqual(callOrder, [
+        'sessions.prepare:create:ext-fork-023',
+        'data.flush:ext-fork-023',
+        'sessions.enter:ext-fork-023',
+        'sessions.announce:ext-fork-023',
+        'agents.enter:ext-fork-023',
+        'agents.announce:ext-fork-023:startup',
+      ]);
+      await extFromData.dispose();
+
+      // 5. readSessionEvents 通过 sessionData.open(id, { mode: 'read' }) 读取并释放句柄
+      callOrder.length = 0;
+      const found = coordinator.findPeerBySessionId('peer-023-ext1');
+      assert.ok(found);
+      await coordinator.forkPeer(undefined, found.nexus.id, {
+        fromPeer: 'peer-023-ext1',
+        alias: 'ext-child',
+        prompt: 'check readSessionEvents',
+      }).catch(() => {
+        // createPeerSession 在测试里未连接 baseFactory.createAgent 的真实 Host 环境时可能被上面 mock 拦截或成功，此处只需验证 readSessionEvents 调用了 sessionData.open:read
+      });
+      assert.ok(callOrder.includes('sessionData.open:read:peer-023-ext1'));
+      assert.ok(callOrder.includes('data.close:peer-023-ext1'));
+    } finally {
       uninstall();
       await coordinator.dispose();
       messageBus.dispose();

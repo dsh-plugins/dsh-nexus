@@ -77,7 +77,7 @@ Inspect active path-prefix write leases, owner aliases, and remaining TTL countd
 
 ### Requirements
 - **Node.js**: `>= 24.9.0`
-- **DeepSeek Harness (DSH)**: `>= 0.2.2-rc.1 < 0.3.0`
+- **DeepSeek Harness (DSH)**: `>= 0.2.2-rc.1 < 0.3.0 || >= 0.2.3-alpha.0 < 0.3.0` (verified on `0.2.2-rc.5` and `0.2.3-alpha.4`)
 - **Required Companion Plugin**: `@dsh-plugin/dsh-loader` (`^2.0.0-0`)
 
 ### Install

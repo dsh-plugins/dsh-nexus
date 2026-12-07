@@ -18,6 +18,8 @@ import type {
   DshAgentLike,
   DshAgentPresetsServiceLike,
   DshAgentRegistryLike,
+  DshSessionDataLike,
+  DshSessionDataServiceLike,
   DshSessionPersistenceLike,
   DshSessionStoreLike,
   DshStoredSessionHandle,
@@ -85,6 +87,111 @@ export function installCompositeAgentFactory(params: {
     return undefined;
   };
 
+  const initializeExternalFromData = async (
+    data: DshSessionDataLike,
+    options: {
+      mode: 'create' | 'restore';
+      agentOptions?: unknown;
+      setup?: unknown;
+      signal?: AbortSignal;
+    },
+  ): Promise<DshAgentHandle> => {
+    const sessionId = String(data.header?.id ?? '');
+    const preset = typeof data.header?.agentPreset === 'string' ? data.header.agentPreset : undefined;
+    const ext = resolveExternalHarness(sessionId, preset);
+    const adapter = ext ? adapters.get(ext.harness) : undefined;
+    if (!ext || !adapter) {
+      await data.close().catch(() => {});
+      throw new Error(`未注册或无法识别外部 Harness 会话：${sessionId}`);
+    }
+
+    let session: ReturnType<DshSessionStoreLike['prepare']>;
+    try {
+      session = sessions.prepare(data, { mode: options.mode });
+    } catch (error) {
+      await data.close().catch(() => {});
+      throw error;
+    }
+
+    let detachSession: (() => void) | undefined;
+    let detachAgent: (() => void) | undefined;
+    try {
+      // DSH 0.2.3+ Persistence Invariant: seed/resume markers buffered prior to entry must flush BEFORE sessions.enter();
+      // once entered, live session/event listeners write to the same handle, so flushing post-entry would double-append.
+      if (options.signal?.aborted !== true) {
+        await data.flush();
+      }
+
+      const cwdRaw = data.header?.cwd;
+      const cwd = typeof cwdRaw === 'string' && cwdRaw.trim() ? resolve(cwdRaw) : process.cwd();
+      const bound =
+        ext.nexus && ext.peer
+          ? { nexus: ext.nexus, peer: ext.peer }
+          : await coordinator.ensureSessionBoundToNexus({
+              sessionId,
+              alias: `${ext.harness}-${sessionId.slice(-4)}`,
+              harness: ext.harness,
+              cwd,
+              model: (options.agentOptions as Record<string, unknown> | undefined)?.model as string | undefined,
+            });
+
+      const sourceHandle =
+        options.mode === 'create' && bound.peer.forkMode === 'native' && bound.peer.forkedFromPeerId
+          ? bound.nexus.peers.find((p) => p.peerId === bound.peer.forkedFromPeerId)?.nativeHandle
+          : undefined;
+
+      const agent = new ExternalHarnessAgent(
+        ctx,
+        loader,
+        coordinator,
+        adapter,
+        bound.nexus,
+        bound.peer,
+        session,
+        (options.agentOptions as Record<string, unknown> | undefined) ?? {},
+        sourceHandle,
+        log,
+      );
+
+      detachSession = sessions.enter(session);
+      sessions.announce(session);
+
+      if (typeof options.setup === 'function') {
+        const commitObj = await (
+          options.setup as (c: HostCordisContext, a?: DshAgentLike) => Promise<{ commit?(): void } | void>
+        )(agent.ctx, agent);
+        commitObj?.commit?.();
+      }
+
+      detachAgent = agents.enter(agent);
+      const source = options.mode === 'create' ? 'startup' : 'resume';
+      await agents.announce(agent, source, options.signal);
+      if (agents.announce.length <= 1) {
+        ctx.emit?.('agent/session-start', { agent, source });
+      }
+      coordinator.registerLiveHost(bound.nexus, bound.peer, agent);
+
+      return {
+        agent,
+        dispose: async () => {
+          managedHandles.delete(sessionId);
+          coordinator.unregisterLiveHost(sessionId);
+          await agent.dispose();
+          await data.close().catch((err) => {
+            log.warn(`关闭持久化数据句柄 ${sessionId} 失败: ${String(err)}`);
+          });
+          detachAgent?.();
+          detachSession?.();
+        },
+      };
+    } catch (error) {
+      detachAgent?.();
+      detachSession?.();
+      await data.close().catch(() => {});
+      throw error;
+    }
+  };
+
   const compositeFactory: DshAgentFactoryLike = {
     createAgent: async (ownerCtx, options) => {
       const sessionId = String(options.sessionId ?? '');
@@ -112,6 +219,22 @@ export function installCompositeAgentFactory(params: {
       }
 
       const signal = options.signal instanceof AbortSignal ? options.signal : undefined;
+      const sessionData = loader.services.get('sessionData') as DshSessionDataServiceLike | undefined;
+      if (typeof sessionData?.create === 'function') {
+        const data = await sessionData.create(sessionId, meta, {
+          ...(options.seed !== undefined ? { seed: options.seed } : {}),
+          ...(options.inheritedEventCount !== undefined ? { inheritedEventCount: options.inheritedEventCount } : {}),
+          ...(options.parentSource !== undefined ? { parentSource: options.parentSource } : {}),
+          ...(signal ? { signal } : {}),
+        });
+        return initializeExternalFromData(data, {
+          mode: 'create',
+          agentOptions: options.agentOptions,
+          setup: options.setup,
+          signal,
+        });
+      }
+
       const session = sessions.prepare(sessionId, {
         ...(options.seed !== undefined ? { seed: options.seed } : {}),
         ...(options.inheritedEventCount !== undefined ? { inheritedEventCount: options.inheritedEventCount } : {}),
@@ -204,6 +327,28 @@ export function installCompositeAgentFactory(params: {
     resume: async (ownerCtx, options) => {
       const resumeSessionId = String(options.resumeSessionId ?? '');
       const signal = options.signal instanceof AbortSignal ? options.signal : undefined;
+
+      const sessionData = loader.services.get('sessionData') as DshSessionDataServiceLike | undefined;
+      if (typeof sessionData?.open === 'function') {
+        const data = await sessionData.open(resumeSessionId, {
+          mode: 'write',
+          ...(signal ? { signal } : {}),
+        });
+        const preset = typeof data.header?.agentPreset === 'string' ? data.header.agentPreset : undefined;
+        const ext = resolveExternalHarness(resumeSessionId, preset);
+        if (!ext) {
+          await data.close().catch(() => {});
+          if (!baseFactory) throw new Error('原生 AgentFactory 尚未就绪。');
+          return baseFactory.resume(ownerCtx, options);
+        }
+        return initializeExternalFromData(data, {
+          mode: 'restore',
+          agentOptions: options.agentOptions,
+          setup: options.setup,
+          signal,
+        });
+      }
+
       const persistence = loader.services.get('sessionPersistence') as DshSessionPersistenceLike | undefined;
       if (!persistence) {
         throw new Error('缺少 sessionPersistence 服务，无法冷恢复会话。');
@@ -377,6 +522,24 @@ export function installCompositeAgentFactory(params: {
         throw error;
       }
     },
+
+    createFromData: async (ownerCtx, data, options) => {
+      const sessionId = String(data?.header?.id ?? '');
+      const preset = typeof data?.header?.agentPreset === 'string' ? data.header.agentPreset : undefined;
+      const ext = resolveExternalHarness(sessionId, preset);
+      if (!ext) {
+        if (!baseFactory?.createFromData) {
+          throw new Error('原生 AgentFactory 不支持 createFromData。');
+        }
+        return baseFactory.createFromData(ownerCtx, data, options);
+      }
+      return initializeExternalFromData(data, {
+        mode: options.mode === 'restore' ? 'restore' : 'create',
+        agentOptions: options.agentOptions,
+        setup: options.setup,
+        signal: options.signal instanceof AbortSignal ? options.signal : undefined,
+      });
+    },
   };
 
   const rawRegistry = (
@@ -520,6 +683,15 @@ export function installCompositeAgentFactory(params: {
     readSessionEvents: async (sessionId) => {
       const live = sessions.get(sessionId);
       if (live) return getSessionEvents(live);
+      const sessionData = loader.services.get('sessionData') as DshSessionDataServiceLike | undefined;
+      if (typeof sessionData?.open === 'function') {
+        const data = await sessionData.open(sessionId, { mode: 'read' });
+        try {
+          return [...(data.snapshotEvents?.() ?? [])];
+        } finally {
+          await data.close().catch(() => {});
+        }
+      }
       const persistence = loader.services.get('sessionPersistence') as DshSessionPersistenceLike | undefined;
       if (persistence?.open) {
         const handle = await persistence.open(sessionId, 'read');

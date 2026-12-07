@@ -3,6 +3,11 @@ import type { HostAPI } from '@dsh-plugin/dsh-loader';
 import type { NexusCoordinator } from '../core/coordinator.js';
 import { NEXUS_API_PREFIX, type HarnessId, type PeerLifecycle } from '../protocol/types.js';
 
+interface DshWebPeerScope {
+  principal?: { kind?: string };
+  signal?: AbortSignal;
+}
+
 /**
  * 注册同源浏览器鉴权的 `/_dsh/dsh-nexus` HTTP + SSE 接口。
  * 供前端侧栏面板、拓扑图、共享黑板、文件锁管理与全局待审批横幅调用。
@@ -24,32 +29,10 @@ export function registerNexusHttp(
 
   const unregister = loader.web.register(
     NEXUS_API_PREFIX,
-    (req: IncomingMessage, res: ServerResponse) => {
+    (req: IncomingMessage, res: ServerResponse, peer?: DshWebPeerScope) => {
       void (async () => {
-        const connection = loader.services.get('connection') as
-          | {
-              authorizeIndex?(req: IncomingMessage, res: ServerResponse): boolean;
-              admit?(req: IncomingMessage):
-                | { rejection: number }
-                | { peer?: { principal?: { kind?: string }; signal?: AbortSignal } };
-            }
-          | undefined;
-        if (!connection) {
-          reply(res, 503, { error: '宿主 connection 鉴权服务未就绪，拒绝访问。' });
-          return;
-        }
-        if (typeof connection.authorizeIndex === 'function') {
-          if (!connection.authorizeIndex(req, res)) {
-            return;
-          }
-        } else if (typeof connection.admit === 'function') {
-          const admission = connection.admit(req);
-          if ('rejection' in admission) {
-            reply(res, admission.rejection, { error: '未通过宿主会话鉴权。' });
-            return;
-          }
-          const peer = admission.peer;
-          if (!peer?.signal || !peer.principal) {
+        if (peer !== undefined) {
+          if (!peer.signal || !peer.principal) {
             reply(res, 503, { error: '宿主会话鉴权上下文缺失。' });
             return;
           }
@@ -62,14 +45,57 @@ export function registerNexusHttp(
             return;
           }
         } else {
-          reply(res, 503, { error: '宿主 connection 鉴权接口不可用，拒绝访问。' });
-          return;
+          const connection = loader.services.get('connection') as
+            | {
+                authorizeIndex?(req: IncomingMessage, res: ServerResponse): boolean;
+                admit?(req: IncomingMessage):
+                  | { rejection: number }
+                  | { peer?: DshWebPeerScope };
+              }
+            | undefined;
+          if (!connection) {
+            reply(res, 503, { error: '宿主 connection 鉴权服务未就绪，拒绝访问。' });
+            return;
+          }
+          if (typeof connection.authorizeIndex === 'function') {
+            if (!connection.authorizeIndex(req, res)) {
+              return;
+            }
+          } else if (typeof connection.admit === 'function') {
+            const admission = connection.admit(req);
+            if ('rejection' in admission) {
+              reply(res, admission.rejection, { error: '未通过宿主会话鉴权。' });
+              return;
+            }
+            const admittedPeer = admission.peer;
+            if (!admittedPeer?.signal || !admittedPeer.principal) {
+              reply(res, 503, { error: '宿主会话鉴权上下文缺失。' });
+              return;
+            }
+            if (admittedPeer.signal.aborted) {
+              reply(res, 401, { error: '宿主会话鉴权已失效。' });
+              return;
+            }
+            if (admittedPeer.principal.kind !== 'owner') {
+              reply(res, 403, { error: '仅允许本机属主访问 dsh-nexus 接口。' });
+              return;
+            }
+          } else {
+            reply(res, 503, { error: '宿主 connection 鉴权接口不可用，拒绝访问。' });
+            return;
+          }
         }
+
         const origin = req.headers.origin;
-        if (
-          req.headers['sec-fetch-site'] === 'cross-site'
-          || (origin && new URL(origin).host !== req.headers.host)
-        ) {
+        let sameOrigin = true;
+        if (origin) {
+          try {
+            sameOrigin = new URL(origin).host === req.headers.host;
+          } catch {
+            sameOrigin = false;
+          }
+        }
+        if (req.headers['sec-fetch-site'] === 'cross-site' || !sameOrigin) {
           reply(res, 403, { error: '拒绝跨站访问 dsh-nexus 接口。' });
           return;
         }

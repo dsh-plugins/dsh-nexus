@@ -22,8 +22,29 @@ export interface DshSessionLike {
   ): { seq: number };
 }
 
+export interface DshSessionDataLike {
+  readonly header: DshSessionLike['header'];
+  readonly inheritedEventCount?: number;
+  snapshotEvents?(fromSeq?: number, toSeqExclusive?: number): readonly SessionEventLike[];
+  flush(): Promise<void>;
+  close(): Promise<void>;
+}
+
+export interface DshSessionDataServiceLike {
+  create(
+    headerOrId: string | Record<string, unknown>,
+    metaOrOptions?: Record<string, unknown>,
+    options?: Record<string, unknown>,
+  ): Promise<DshSessionDataLike>;
+  open(
+    id: string,
+    options: { mode: 'read' | 'write'; signal?: AbortSignal },
+  ): Promise<DshSessionDataLike>;
+}
+
 export interface DshSessionStoreLike {
   prepare(id?: string, options?: Record<string, unknown>): DshSessionLike;
+  prepare(data: DshSessionDataLike, options: { mode: 'create' | 'restore' }): DshSessionLike;
   enter(session: DshSessionLike): () => void;
   announce(session: DshSessionLike): void;
   flush(session: DshSessionLike): Promise<boolean>;
@@ -62,12 +83,22 @@ export interface DshAgentHandle {
 export interface DshAgentFactoryLike {
   createAgent(ownerCtx: HostCordisContext, options: Record<string, unknown>): Promise<DshAgentHandle>;
   resume(ownerCtx: HostCordisContext, options: Record<string, unknown>): Promise<DshAgentHandle>;
+  createFromData?(
+    ownerCtx: HostCordisContext,
+    data: DshSessionDataLike,
+    options: Record<string, unknown>,
+  ): Promise<DshAgentHandle>;
 }
 
 export interface DshAgentRegistryLike {
   setFactory(factory: DshAgentFactoryLike): () => void;
   create(options: Record<string, unknown>): Promise<DshAgentHandle>;
   resume(options: Record<string, unknown>): Promise<DshAgentHandle>;
+  createFromData?(
+    ownerCtx: HostCordisContext,
+    data: DshSessionDataLike,
+    options: Record<string, unknown>,
+  ): Promise<DshAgentHandle>;
   enter(agent: DshAgentLike): () => void;
   announce(agent: DshAgentLike, source?: string, signal?: AbortSignal): void | Promise<void>;
   get(id: string): DshAgentLike | undefined;
@@ -188,6 +219,7 @@ export interface HostCordisContext extends CordisContext {
   readonly approval?: DshApprovalServiceLike;
   readonly userQuestions?: DshUserQuestionsServiceLike;
   readonly agentPresets?: DshAgentPresetsServiceLike;
+  readonly sessionData?: DshSessionDataServiceLike;
   readonly sessionPersistence?: DshSessionPersistenceLike;
   readonly sessionProjections?: DshProjectionRegistryLike;
   readonly tools?: DshToolsRegistryLike;
