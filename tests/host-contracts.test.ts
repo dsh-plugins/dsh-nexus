@@ -13,58 +13,78 @@ import {
 } from '../src/core/index.js';
 import { buildNexusToolCatalog } from '../src/mcp/tool-catalog.js';
 import { extractWritePathsFromToolArgs, jsonSchemaToDshParameterSpec } from '../src/host/index.js';
+import { installCompositeAgentFactory } from '../src/host/composite-factory.js';
+import { ExternalHarnessAgent, getSessionEvents } from '../src/host/external-agent.js';
 import { registerNexusProjection } from '../src/host/projection.js';
+import type { DshAgentFactoryLike, DshSessionLike, HostCordisContext } from '../src/host/dsh-types.js';
+import { DshNativeAdapter } from '../src/harness/dsh-native-adapter.js';
+import type { HarnessAdapter, HarnessSession } from '../src/protocol/types.js';
+
+function createTestCoordinator(dirName: string, adapters = new Map<any, HarnessAdapter>()) {
+  const store = new AtomicJsonStore(join(tmpdir(), `${dirName}-${Date.now()}-${Math.random().toString(16).slice(2)}`));
+  const leaseManager = new FileLeaseManager();
+  const deadlockDetector = new DeadlockDetector();
+  const messageBus = new PeerMessageBus({ quietWindowMs: 50, maxCollectingMs: 200 });
+  const processLedger = new ProcessLedger(store);
+  const coordinator = new NexusCoordinator({
+    store,
+    leaseManager,
+    deadlockDetector,
+    messageBus,
+    processLedger,
+    adapters,
+    getConfig: () => ({
+      maxPeers: 8,
+      defaultLeaseTtlSec: 600,
+      quietWindowMs: 2000,
+      maxCollectingMs: 10000,
+      canClosePeersPolicy: 'human-only',
+      claudePermissionMode: 'default',
+    }),
+    mcpEndpointBase: () => ({
+      url: 'http://127.0.0.1:0/mcp/nexus',
+      leaseCheckUrl: 'http://127.0.0.1:0/internal/lease-check',
+    }),
+    log: { info: () => {}, warn: () => {}, error: () => {} },
+  });
+  return { store, coordinator, messageBus };
+}
 
 describe('DSH 0.2.2 宿主工具 Schema、写锁路径与投影契约', () => {
   it('jsonSchemaToDshParameterSpec 转换全部 8 个 nexus_* 工具为合法参数映射表', () => {
-    const store = new AtomicJsonStore(join(tmpdir(), `dshn-schema-${Date.now()}`));
-    const coordinator = new NexusCoordinator({
-      store,
-      leaseManager: new FileLeaseManager(),
-      deadlockDetector: new DeadlockDetector(),
-      messageBus: new PeerMessageBus({ quietWindowMs: 50, maxCollectingMs: 200 }),
-      processLedger: new ProcessLedger(store),
-      adapters: new Map(),
-      getConfig: () => ({
-        maxPeers: 8,
-        defaultLeaseTtlSec: 600,
-        quietWindowMs: 2000,
-        maxCollectingMs: 10000,
-        canClosePeersPolicy: 'human-only',
-        claudePermissionMode: 'default',
-      }),
-      mcpEndpointBase: () => ({ url: 'http://127.0.0.1:0/mcp/nexus', leaseCheckUrl: 'http://127.0.0.1:0/internal/lease-check' }),
-      log: { info: () => {}, warn: () => {}, error: () => {} },
-    });
+    const { coordinator, messageBus } = createTestCoordinator('dshn-schema');
+    try {
+      const catalog = buildNexusToolCatalog(coordinator);
+      assert.equal(catalog.length, 8);
 
-    const catalog = buildNexusToolCatalog(coordinator);
-    assert.equal(catalog.length, 8);
+      const forbiddenKeywords = new Set(['minimum', 'maximum', 'minItems', 'maxItems', 'minLength', 'maxLength']);
+      const checkNoForbidden = (node: unknown, path: string): void => {
+        if (!node || typeof node !== 'object') return;
+        if (Array.isArray(node)) {
+          node.forEach((entry, idx) => checkNoForbidden(entry, `${path}[${idx}]`));
+          return;
+        }
+        for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+          assert.ok(!forbiddenKeywords.has(k), `不应包含 DSH 不支持的 Schema 关键字 ${path}.${k}`);
+          checkNoForbidden(v, `${path}.${k}`);
+        }
+      };
 
-    const forbiddenKeywords = new Set(['minimum', 'maximum', 'minItems', 'maxItems', 'minLength', 'maxLength']);
-    const checkNoForbidden = (node: unknown, path: string): void => {
-      if (!node || typeof node !== 'object') return;
-      if (Array.isArray(node)) {
-        node.forEach((entry, idx) => checkNoForbidden(entry, `${path}[${idx}]`));
-        return;
+      for (const tool of catalog) {
+        const paramSpec = jsonSchemaToDshParameterSpec(tool.inputSchema);
+        assert.equal(typeof paramSpec, 'object');
+        assert.ok(!('type' in paramSpec), `${tool.name} 顶层不应保留 type: 'object'`);
+        assert.ok(!('properties' in paramSpec), `${tool.name} 顶层不应保留 properties 包裹`);
+        checkNoForbidden(paramSpec, tool.name);
+
+        if (tool.name === 'nexus_send') {
+          assert.equal(paramSpec.to?.required, true);
+          assert.ok(Array.isArray(paramSpec.to?.oneOf));
+          assert.equal(paramSpec.message?.required, true);
+        }
       }
-      for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-        assert.ok(!forbiddenKeywords.has(k), `不应包含 DSH 不支持的 Schema 关键字 ${path}.${k}`);
-        checkNoForbidden(v, `${path}.${k}`);
-      }
-    };
-
-    for (const tool of catalog) {
-      const paramSpec = jsonSchemaToDshParameterSpec(tool.inputSchema);
-      assert.equal(typeof paramSpec, 'object');
-      assert.ok(!('type' in paramSpec), `${tool.name} 顶层不应保留 type: 'object'`);
-      assert.ok(!('properties' in paramSpec), `${tool.name} 顶层不应保留 properties 包裹`);
-      checkNoForbidden(paramSpec, tool.name);
-
-      if (tool.name === 'nexus_send') {
-        assert.equal(paramSpec.to?.required, true);
-        assert.ok(Array.isArray(paramSpec.to?.oneOf));
-        assert.equal(paramSpec.message?.required, true);
-      }
+    } finally {
+      messageBus.dispose();
     }
   });
 
@@ -136,5 +156,328 @@ describe('DSH 0.2.2 宿主工具 Schema、写锁路径与投影契约', () => {
 
     await cleanup();
     assert.equal(disposed, true);
+  });
+});
+
+describe('DSH 0.2.2 AgentFactory 代理、snapshotEvents、persistence.open 与状态同步', () => {
+  it('getSessionEvents 在缺少 .events 时回退至 snapshotEvents()', () => {
+    const snapSession: DshSessionLike = {
+      id: 's1',
+      seq: 1,
+      snapshotEvents: () => [{ type: 'turn/start', seq: 0, data: { turn: 3 } }],
+      header: { id: 's1', cwd: '/tmp' },
+      append: () => ({ seq: 1 }),
+    };
+    assert.equal(getSessionEvents(snapSession).length, 1);
+    assert.equal(getSessionEvents(snapSession)[0].data?.turn, 3);
+  });
+
+  it('installCompositeAgentFactory 保持盒装 { target }、调用 persistence.open/create 并同步 agent/status', async () => {
+    const mockAdapter: HarnessAdapter = {
+      id: 'codex',
+      capabilities: {
+        supportsStreaming: true,
+        supportsReasoningStream: true,
+        supportsNativeTools: false,
+        supportsHttpMcp: true,
+        supportsSteerInTurn: true,
+        supportsSessionResume: true,
+        supportsNativeFork: true,
+        subagentBlockerMode: 'cli-flag',
+      },
+      probeAvailability: async () => ({ harness: 'codex', available: true, diagnostics: {} }),
+      listModels: async () => [],
+      openSession: async (spec): Promise<HarnessSession> => ({
+        peerId: spec.peerId,
+        nativeHandle: 'h1',
+        sendPrompt: async () => {},
+        cancelTurn: async () => {},
+        dispose: async () => {},
+      }),
+    };
+
+    const { coordinator } = createTestCoordinator(
+      'dshn-cf',
+      new Map<any, HarnessAdapter>([
+        ['codex', mockAdapter],
+        ['dsh-native', new DshNativeAdapter()],
+      ]),
+    );
+    await coordinator.initialize();
+
+    let delegatedBaseCreate = 0;
+    let persistedCreateCalls = 0;
+    let persistedReadOpened = 0;
+    let persistedWriteOpened = 0;
+    let announcedSource: string | undefined;
+    const statusListeners: Array<(payload: unknown) => void> = [];
+
+    const baseFactory: DshAgentFactoryLike = {
+      createAgent: async (_ownerCtx, opts) => {
+        delegatedBaseCreate += 1;
+        return {
+          agent: {
+            id: String(opts.sessionId),
+            options: {},
+            session: {
+              id: String(opts.sessionId),
+              seq: 0,
+              snapshotEvents: () => [],
+              header: { id: String(opts.sessionId), cwd: '/tmp' },
+              append: () => ({ seq: 0 }),
+            },
+            inbox: {},
+            status: 'idle',
+            ctx: {} as HostCordisContext,
+            cancel: () => {},
+            whenIdle: async () => {},
+            runMaintenance: async (t) => t(new AbortController().signal),
+            send: () => {},
+            followup: () => {},
+            steer: () => {},
+            inject: () => {},
+          },
+          dispose: async () => {},
+        };
+      },
+      resume: async () => {
+        throw new Error('unused');
+      },
+    };
+
+    const liveSessions = new Map<string, DshSessionLike>();
+    const liveAgents = new Map<string, unknown>();
+    const agentRegistry = {
+      factory: { target: baseFactory },
+      setFactory(f: DshAgentFactoryLike) {
+        this.factory = { target: f };
+        return () => {};
+      },
+      create: async (opts: Record<string, unknown>) => agentRegistry.factory.target.createAgent(mockCtx, opts),
+      resume: async (opts: Record<string, unknown>) => agentRegistry.factory.target.resume(mockCtx, opts),
+      enter(agent: { id: string }) {
+        liveAgents.set(agent.id, agent);
+        return () => {
+          liveAgents.delete(agent.id);
+        };
+      },
+      async announce(_agent: unknown, source?: string) {
+        announcedSource = source;
+      },
+      get: (id: string) => liveAgents.get(id),
+      list: () => [...liveAgents.values()],
+      withInitiator: <T>(_a: unknown, op: () => T) => op(),
+    };
+
+    const storedLogs = new Map<string, Array<{ type: string; seq: number; data: Record<string, unknown> }>>([
+      ['cold-peer', [{ type: 'turn/start', seq: 0, data: { turn: 2 } }]],
+    ]);
+
+    const services: Record<string, unknown> = {
+      agents: agentRegistry,
+      sessions: {
+        prepare(id = 's-auto', opts: Record<string, unknown> = {}): DshSessionLike {
+          const buf = Array.isArray(opts.seed) ? [...(opts.seed as any[])] : [];
+          return {
+            id,
+            get seq() {
+              return buf.length;
+            },
+            snapshotEvents: () => buf,
+            inheritedEventCount: 0,
+            header: {
+              id,
+              cwd: '/tmp',
+              ...((opts.meta as Record<string, unknown>) ?? {}),
+            },
+            append(type, data) {
+              const seq = buf.length;
+              buf.push({ type, seq, data });
+              return { seq };
+            },
+          };
+        },
+        enter(s: DshSessionLike) {
+          liveSessions.set(s.id, s);
+          return () => liveSessions.delete(s.id);
+        },
+        announce() {},
+        flush: async () => true,
+        get: (id: string) => liveSessions.get(id),
+        list: () => [...liveSessions.values()],
+      },
+      sessionPersistence: {
+        async create() {
+          persistedCreateCalls += 1;
+          return {
+            read: async () => ({ events: [] }),
+            append: async () => {},
+            close: async () => {},
+          };
+        },
+        async open(id: string, access: 'read' | 'write') {
+          if (access === 'read') persistedReadOpened += 1;
+          else persistedWriteOpened += 1;
+          return {
+            header: { id, cwd: '/tmp', agentPreset: 'nexus-codex' },
+            inheritedEventCount: 0,
+            read: async () => ({ events: storedLogs.get(id) ?? [] }),
+            append: async () => {},
+            close: async () => {},
+          };
+        },
+      },
+    };
+
+    const mockCtx: HostCordisContext = {
+      on(event, listener) {
+        if (event === 'agent/status') {
+          statusListeners.push(listener);
+        }
+        return () => {};
+      },
+    } as HostCordisContext;
+
+    const fakeLoader = {
+      services: { get: (k: string) => services[k] },
+      patch: {
+        method(target: Record<string, unknown>, key: string, wrapper: (orig: any) => any) {
+          const orig = target[key];
+          target[key] = wrapper(orig);
+          return {
+            dispose() {
+              target[key] = orig;
+            },
+          };
+        },
+      },
+    } as unknown as HostAPI;
+
+    const uninstall = installCompositeAgentFactory({
+      ctx: mockCtx,
+      loader: fakeLoader,
+      coordinator,
+      adapters: new Map([['codex', mockAdapter]]),
+      log: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+
+    // 验证盒装结构保持 { target }
+    assert.ok('target' in agentRegistry.factory);
+    assert.notEqual(agentRegistry.factory.target, baseFactory);
+
+    // 1. 普通会话透传给 baseFactory
+    const nativeHandle = await agentRegistry.create({ sessionId: 'normal-1', meta: { cwd: '/tmp' } });
+    assert.equal(delegatedBaseCreate, 1);
+
+    // 2. 外部 Harness 会话触发 persistence.create + announce('startup')
+    const extHandle = await agentRegistry.create({
+      sessionId: 'ext-1',
+      meta: { cwd: '/tmp', agentPreset: 'nexus-codex' },
+    });
+    assert.equal(persistedCreateCalls, 1);
+    assert.equal(announcedSource, 'startup');
+
+    // 3. persistence.open('write') 冷恢复外部会话，且 persistence.open('read') 冷读历史
+    const resumed = await agentRegistry.resume({ resumeSessionId: 'cold-peer' });
+    assert.equal(persistedWriteOpened, 1);
+    assert.equal(announcedSource, 'resume');
+    await resumed.dispose();
+
+    const { nexus, initialPeer } = await coordinator.createNexus({
+      name: 'NativeStatusMesh',
+      cwd: '/tmp',
+    });
+    const dshPeer = await coordinator.spawnPeer(undefined, nexus.id, {
+      alias: 'native-dev',
+      harness: 'dsh-native',
+      role: 'dev',
+      prompt: 'hi',
+    });
+    assert.equal(dshPeer.status, 'idle');
+    statusListeners.forEach((fn) => fn({ agent: { id: dshPeer.peerId }, status: 'running' }));
+    assert.equal(
+      coordinator.getNexus(nexus.id)!.peers.find((p) => p.peerId === dshPeer.peerId)?.status,
+      'running',
+    );
+    statusListeners.forEach((fn) => fn({ agent: { id: dshPeer.peerId }, status: 'idle' }));
+    assert.equal(
+      coordinator.getNexus(nexus.id)!.peers.find((p) => p.peerId === dshPeer.peerId)?.status,
+      'idle',
+    );
+    void initialPeer;
+
+    // 4. 测试 ExternalHarnessAgent 使用 DSH 数组形式 userQuestions 答案 + snapshotEvents
+    let resolvedQuestionAnswers: Record<string, string[]> | undefined;
+    const qAdapter: HarnessAdapter = {
+      ...mockAdapter,
+      openSession: async (spec, sink) => {
+        resolvedQuestionAnswers = await sink.requestUserQuestion?.([
+          { id: 'q1', question: 'choose', options: [{ id: 'a', label: 'OptA' }] },
+        ]);
+        return {
+          peerId: spec.peerId,
+          nativeHandle: 'q-h1',
+          sendPrompt: async () => sink.emit({ type: 'turn-completed', status: 'completed', answerText: 'ok' }),
+          cancelTurn: async () => {},
+          dispose: async () => {},
+        };
+      },
+    };
+    const qLoader = {
+      services: {
+        get(k: string) {
+          if (k === 'userQuestions') {
+            return { ask: async () => ({ answers: [{ id: 'q1', selected: ['OptA'], custom: 'note' }] }) };
+          }
+          return services[k];
+        },
+      },
+    } as unknown as HostAPI;
+    const qSession = (services.sessions as any).prepare('q-peer', { meta: { cwd: '/tmp' } });
+    const qAgent = new ExternalHarnessAgent(
+      mockCtx,
+      qLoader,
+      coordinator,
+      qAdapter,
+      nexus,
+      {
+        peerId: 'q-peer',
+        alias: 'q1',
+        harness: 'codex',
+        role: 'dev',
+        lifecycle: 'peer',
+        status: 'idle',
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      qSession,
+      {},
+    );
+    await qAgent.sendPrompt({ text: 'ask me', sourceKind: 'user-rpc' });
+    await qAgent.whenIdle();
+    assert.deepEqual(resolvedQuestionAnswers, { q1: ['OptA', 'note'] });
+    await qAgent.dispose();
+
+    await extHandle.dispose();
+    await nativeHandle.dispose();
+
+    // 5. 测试通过 persistence.open('read') 冷读未挂载节点的事件历史
+    nexus.peers.push({
+      peerId: 'cold-peer',
+      alias: 'cold-reader',
+      harness: 'codex',
+      role: 'dev',
+      lifecycle: 'peer',
+      status: 'idle',
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    const coldSummary = await coordinator.readPeer(undefined, nexus.id, { peerId: 'cold-peer', detail: 'full' });
+    assert.equal(coldSummary.events?.length, 1);
+    assert.ok(persistedReadOpened >= 1);
+
+    uninstall();
+    assert.equal(agentRegistry.factory.target, baseFactory);
+    await coordinator.dispose();
   });
 });

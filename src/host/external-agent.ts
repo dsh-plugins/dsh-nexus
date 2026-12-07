@@ -26,6 +26,18 @@ interface QueuedPromptItem {
 }
 
 /**
+ * 安全读取 DSH Session 事件快照：
+ * 优先调用 `@deepseek-ai/dsh-session@0.2.2+` 的 `snapshotEvents()`，
+ * 兼容早期版本及测试 Mock 中的 `session.events` 数组。
+ */
+export function getSessionEvents(session: DshSessionLike): readonly SessionEventLike[] {
+  if (typeof session.snapshotEvents === 'function') {
+    return session.snapshotEvents();
+  }
+  return session.events ?? [];
+}
+
+/**
  * 将外部 Harness（Codex / AGY ACP / Claude Code）完整适配为 DSH 原生 `Agent`：
  * - 实现 `id / options / session / inbox / status / ctx / send / followup / steer / inject / cancel / whenIdle / runMaintenance`；
  * - 懒启动：仅在收到消息执行或显式唤醒时拉起原生子进程，冷查看历史只读 DSH JSONL；
@@ -68,7 +80,8 @@ export class ExternalHarnessAgent implements DshAgentLike, PeerRuntimeHost {
     this.options = agentOptions;
     this.ctx = hostCtx.extend ? hostCtx.extend({ agent: this }) : hostCtx;
 
-    const lastTurn = session.events.findLast((e) => e.type === 'turn/start')?.data?.turn;
+    const existingEvents = getSessionEvents(session);
+    const lastTurn = existingEvents.findLast((e) => e.type === 'turn/start')?.data?.turn;
     const initialTurn = typeof lastTurn === 'number' ? lastTurn : 0;
     this.translator = new EventTranslator(
       session,
@@ -192,11 +205,16 @@ export class ExternalHarnessAgent implements DshAgentLike, PeerRuntimeHost {
   }
 
   readEvents(): readonly SessionEventLike[] {
-    return this.session.events;
+    return getSessionEvents(this.session);
+  }
+
+  async prepareNativeFork(): Promise<void> {
+    if (!this.forkSourceHandle) return;
+    await this.ensureNativeSession();
   }
 
   readTranscriptSummary(cursor = 0, detail: 'summary' | 'full' = 'summary') {
-    const events = this.session.events;
+    const events = getSessionEvents(this.session);
     const slice = events.filter((e) => e.seq >= cursor);
     const texts: string[] = [];
     const files = new Set<string>();
@@ -327,8 +345,24 @@ export class ExternalHarnessAgent implements DshAgentLike, PeerRuntimeHost {
                 signal: this.activeAbort?.signal,
               });
               const normalized: Record<string, string[]> = {};
-              for (const [k, v] of Object.entries(res.answers ?? {})) {
-                normalized[k] = Array.isArray(v) ? v : [v];
+              const rawAnswers = res.answers;
+              if (Array.isArray(rawAnswers)) {
+                for (const item of rawAnswers) {
+                  if (!item || typeof item !== 'object') continue;
+                  const itemId = typeof item.id === 'string' ? item.id : undefined;
+                  if (!itemId) continue;
+                  const picked = Array.isArray(item.selected)
+                    ? item.selected.filter((entry: unknown): entry is string => typeof entry === 'string')
+                    : [];
+                  if (typeof item.custom === 'string' && item.custom.trim()) {
+                    picked.push(item.custom.trim());
+                  }
+                  normalized[itemId] = picked;
+                }
+              } else if (rawAnswers && typeof rawAnswers === 'object') {
+                for (const [k, v] of Object.entries(rawAnswers)) {
+                  normalized[k] = Array.isArray(v) ? v : [v];
+                }
               }
               return normalized;
             }

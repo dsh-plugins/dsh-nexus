@@ -65,6 +65,7 @@ export interface PeerRuntimeHost {
   sendPrompt(input: NormalizedPrompt): Promise<void>;
   steerTurn?(input: NormalizedPrompt): Promise<'accepted' | 'unavailable'>;
   cancelTurn(): Promise<void>;
+  prepareNativeFork?(): Promise<void>;
   readEvents(): readonly SessionEventLike[];
   readTranscriptSummary(cursor?: number, detail?: 'summary' | 'full'): {
     cursor: number;
@@ -1342,6 +1343,27 @@ export class NexusCoordinator {
     });
     this.notifyWaiters(found.nexus, fromPeerId, 'reply', toPeerId);
     this.emitChange(found.nexus.id, 'message-delivered');
+  }
+
+  /**
+   * 接收宿主原生 `dsh-native` Agent 的状态变更事件（`agent/status`），
+   * 同步更新协调器中的 `PeerRecord.status`、唤醒 `nexus_wait(idle)` 并在 `one-shot` 首轮结束时自动回传与关闭。
+   */
+  reportNativePeerStatus(peerId: string, status: 'idle' | 'running'): void {
+    const found = this.findPeerBySessionId(peerId);
+    if (!found) return;
+    const { nexus, peer } = found;
+    if (peer.harness !== 'dsh-native' || peer.status === 'closed') {
+      return;
+    }
+    const prevStatus = peer.status;
+    if (prevStatus === 'running' && status === 'idle' && peer.lifecycle === 'one-shot') {
+      const summary = this.liveHosts.get(peerId)?.readTranscriptSummary(0, 'summary').summaryText ?? '';
+      const answerText = summary === '（暂无助手输出）' ? '' : summary;
+      void this.finalizeOneShotPeer(nexus, peer, answerText, 'completed');
+      return;
+    }
+    this.updatePeerStatus(nexus, peer, status);
   }
 
   private updatePeerStatus(nexus: NexusRecord, peer: PeerRecord, nextStatus: PeerStatus): void {

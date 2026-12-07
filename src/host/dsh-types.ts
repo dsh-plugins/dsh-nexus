@@ -4,7 +4,7 @@ import type { SessionEventLike } from '../protocol/messages.js';
 export interface DshSessionLike {
   readonly id: string;
   readonly seq: number;
-  readonly events: readonly SessionEventLike[];
+  readonly events?: readonly SessionEventLike[];
   snapshotEvents?(fromSeq?: number, toSeqExclusive?: number): readonly SessionEventLike[];
   readonly inheritedEventCount?: number;
   readonly header: {
@@ -13,6 +13,7 @@ export interface DshSessionLike {
     readonly parentSession?: string;
     readonly seedLength?: number;
     readonly agentPreset?: string;
+    readonly [key: string]: unknown;
   };
   append(
     type: string,
@@ -141,7 +142,7 @@ export interface DshSessionPersistenceLike {
     access: 'read' | 'write',
     options?: { signal?: AbortSignal },
   ): Promise<DshStoredSessionHandle>;
-  prepare(id: string, signal?: AbortSignal): Promise<{
+  prepare?(id: string, signal?: AbortSignal): Promise<{
     session: DshSessionLike;
     [Symbol.dispose](): void;
   }>;

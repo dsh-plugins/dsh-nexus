@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { resolve } from 'node:path';
 import type { HostAPI } from '@dsh-plugin/dsh-loader';
 import type { NexusCoordinator, PeerRuntimeHost } from '../core/coordinator.js';
 import type { SessionEventLike } from '../protocol/messages.js';
@@ -19,18 +20,32 @@ import type {
   DshAgentRegistryLike,
   DshSessionPersistenceLike,
   DshSessionStoreLike,
+  DshStoredSessionHandle,
   HostCordisContext,
 } from './dsh-types.js';
-import { ExternalHarnessAgent } from './external-agent.js';
+import { ExternalHarnessAgent, getSessionEvents } from './external-agent.js';
+
+interface BoxedAgentFactory {
+  target: DshAgentFactoryLike;
+}
+
+function isBoxedAgentFactory(value: unknown): value is BoxedAgentFactory {
+  return Boolean(
+    value
+    && typeof value === 'object'
+    && 'target' in value
+    && typeof (value as { target?: { createAgent?: unknown } }).target?.createAgent === 'function',
+  );
+}
 
 /**
  * 装饰 `AgentRegistry` 的工厂实现（`CompositeAgentFactory`）：
  * - 全部宿主服务通过 `loader.services.get(...)` 获取，避免触犯 Cordis 严格注入检查；
+ * - 兼容 `@deepseek-ai/dsh-agent@0.2.2+` 的 `factory = { target }` 盒装结构及裸工厂结构；
  * - 若会话预设为 `nexus-codex` / `nexus-agy` / `nexus-claude` 或已注册为外部 Harness Peer，
- *   构造并发布 `ExternalHarnessAgent`（严格遵守 `prepare -> enter -> announce -> agent/session-start`）；
- * - 创建 `dsh-native` 节点时，在 `setup(agentCtx)` 内显式调用 `agentPresets.mount(agentCtx, 'nexus-dsh')`
- *   以确保禁用原生 subagent 的预设生效；
- * - 卸载插件时通过 `loader.patch.method` 自动恢复原工厂。
+ *   构造并发布 `ExternalHarnessAgent`（严格遵守 `prepare -> enter -> announce -> setup -> agents.enter -> agents.announce`）；
+ * - 订阅 `agent/status` 全局事件同步 `dsh-native` 节点状态；
+ * - 卸载插件时通过 `loader.patch.method` 自动恢复原工厂与事件监听。
  */
 export function installCompositeAgentFactory(params: {
   ctx: HostCordisContext;
@@ -47,6 +62,7 @@ export function installCompositeAgentFactory(params: {
   }
 
   let baseFactory: DshAgentFactoryLike | undefined;
+  let wasBoxedFactory = false;
   const managedHandles = new Map<string, DshAgentHandle>();
 
   const isExternalHarness = (harness: HarnessId | undefined): harness is Exclude<HarnessId, 'dsh-native'> =>
@@ -72,9 +88,16 @@ export function installCompositeAgentFactory(params: {
   const compositeFactory: DshAgentFactoryLike = {
     createAgent: async (ownerCtx, options) => {
       const sessionId = String(options.sessionId ?? '');
-      const meta = (options.meta && typeof options.meta === 'object'
-        ? (options.meta as Record<string, unknown>)
-        : {}) as Record<string, unknown>;
+      const meta = {
+        ...((options.meta && typeof options.meta === 'object'
+          ? (options.meta as Record<string, unknown>)
+          : {}) as Record<string, unknown>),
+      };
+      if (typeof meta.cwd !== 'string' || !meta.cwd.trim()) {
+        meta.cwd = process.cwd();
+      } else {
+        meta.cwd = resolve(meta.cwd);
+      }
       const preset = typeof meta.agentPreset === 'string' ? meta.agentPreset : undefined;
       const ext = resolveExternalHarness(sessionId, preset);
 
@@ -88,68 +111,201 @@ export function installCompositeAgentFactory(params: {
         throw new Error(`未注册适配器：${ext.harness}`);
       }
 
+      const signal = options.signal instanceof AbortSignal ? options.signal : undefined;
       const session = sessions.prepare(sessionId, {
         ...(options.seed !== undefined ? { seed: options.seed } : {}),
+        ...(options.inheritedEventCount !== undefined ? { inheritedEventCount: options.inheritedEventCount } : {}),
         meta,
       });
-      const cwd = typeof meta.cwd === 'string' ? meta.cwd : process.cwd();
-      const bound =
-        ext.nexus && ext.peer
-          ? { nexus: ext.nexus, peer: ext.peer }
-          : await coordinator.ensureSessionBoundToNexus({
-              sessionId,
-              alias: `${ext.harness}-${sessionId.slice(-4)}`,
-              harness: ext.harness,
-              cwd,
-              model: (options.agentOptions as Record<string, unknown> | undefined)?.model as string | undefined,
-            });
 
-      const sourceHandle = bound.peer.forkedFromPeerId
-        ? bound.nexus.peers.find((p) => p.peerId === bound.peer.forkedFromPeerId)?.nativeHandle
-        : undefined;
-
-      const agent = new ExternalHarnessAgent(
-        ctx,
-        loader,
-        coordinator,
-        adapter,
-        bound.nexus,
-        bound.peer,
-        session,
-        (options.agentOptions as Record<string, unknown> | undefined) ?? {},
-        bound.peer.forkMode === 'native' ? sourceHandle : undefined,
-        log,
-      );
-
-      if (typeof options.setup === 'function') {
-        const commitObj = await (options.setup as (c: HostCordisContext) => Promise<{ commit?(): void } | void>)(agent.ctx);
-        commitObj?.commit?.();
+      const persistence = loader.services.get('sessionPersistence') as DshSessionPersistenceLike | undefined;
+      let storedHandle: DshStoredSessionHandle | undefined;
+      if (persistence?.create) {
+        storedHandle = await persistence.create(session.header as Record<string, unknown>, {
+          inheritedEventCount: session.inheritedEventCount ?? 0,
+          ...(signal ? { signal } : {}),
+        });
+        const initialEvents = getSessionEvents(session);
+        if (initialEvents.length > 0 && storedHandle.append) {
+          await storedHandle.append(initialEvents);
+        }
       }
 
-      const detachSession = sessions.enter(session);
-      const detachAgent = agents.enter(agent, ownerCtx.agent);
-      sessions.announce(session);
-      agents.announce(agent);
-      ctx.emit?.('agent/session-start', { agent, source: 'startup' });
-      coordinator.registerLiveHost(bound.nexus, bound.peer, agent);
+      let detachSession: (() => void) | undefined;
+      let detachAgent: (() => void) | undefined;
+      try {
+        const cwd = meta.cwd as string;
+        const bound =
+          ext.nexus && ext.peer
+            ? { nexus: ext.nexus, peer: ext.peer }
+            : await coordinator.ensureSessionBoundToNexus({
+                sessionId,
+                alias: `${ext.harness}-${sessionId.slice(-4)}`,
+                harness: ext.harness,
+                cwd,
+                model: (options.agentOptions as Record<string, unknown> | undefined)?.model as string | undefined,
+              });
 
-      return {
-        agent,
-        dispose: async () => {
-          managedHandles.delete(sessionId);
-          coordinator.unregisterLiveHost(sessionId);
-          await agent.dispose();
-          detachAgent();
-          detachSession();
-        },
-      };
+        const sourceHandle = bound.peer.forkedFromPeerId
+          ? bound.nexus.peers.find((p) => p.peerId === bound.peer.forkedFromPeerId)?.nativeHandle
+          : undefined;
+
+        const agent = new ExternalHarnessAgent(
+          ctx,
+          loader,
+          coordinator,
+          adapter,
+          bound.nexus,
+          bound.peer,
+          session,
+          (options.agentOptions as Record<string, unknown> | undefined) ?? {},
+          bound.peer.forkMode === 'native' ? sourceHandle : undefined,
+          log,
+        );
+
+        detachSession = sessions.enter(session);
+        sessions.announce(session);
+
+        if (typeof options.setup === 'function') {
+          const commitObj = await (
+            options.setup as (c: HostCordisContext, a?: DshAgentLike) => Promise<{ commit?(): void } | void>
+          )(agent.ctx, agent);
+          commitObj?.commit?.();
+        }
+
+        detachAgent = agents.enter(agent, ownerCtx.agent);
+        await agents.announce(agent, 'startup', signal);
+        if (agents.announce.length <= 1) {
+          ctx.emit?.('agent/session-start', { agent, source: 'startup' });
+        }
+        coordinator.registerLiveHost(bound.nexus, bound.peer, agent);
+
+        return {
+          agent,
+          dispose: async () => {
+            managedHandles.delete(sessionId);
+            coordinator.unregisterLiveHost(sessionId);
+            await agent.dispose();
+            await storedHandle?.close().catch((err) => {
+              log.warn(`关闭持久化句柄 ${sessionId} 失败: ${String(err)}`);
+            });
+            detachAgent?.();
+            detachSession?.();
+          },
+        };
+      } catch (error) {
+        detachAgent?.();
+        detachSession?.();
+        await storedHandle?.close().catch(() => {});
+        throw error;
+      }
     },
 
     resume: async (ownerCtx, options) => {
       const resumeSessionId = String(options.resumeSessionId ?? '');
+      const signal = options.signal instanceof AbortSignal ? options.signal : undefined;
       const persistence = loader.services.get('sessionPersistence') as DshSessionPersistenceLike | undefined;
       if (!persistence) {
         throw new Error('缺少 sessionPersistence 服务，无法冷恢复会话。');
+      }
+
+      if (typeof persistence.open === 'function') {
+        const handle = await persistence.open(resumeSessionId, 'write', signal ? { signal } : undefined);
+        let session!: ReturnType<DshSessionStoreLike['prepare']>;
+        let preset: string | undefined;
+        let coldEvents: SessionEventLike[] = [];
+        let eventState: unknown;
+        try {
+          const coldRead = await handle.read(0, undefined, signal ? { signal } : undefined);
+          coldEvents = coldRead.events;
+          eventState = coldRead.eventState;
+          preset = typeof handle.header?.agentPreset === 'string' ? handle.header.agentPreset : undefined;
+        } catch (error) {
+          await handle.close().catch(() => {});
+          throw error;
+        }
+
+        const ext = resolveExternalHarness(resumeSessionId, preset);
+        if (!ext) {
+          await handle.close().catch(() => {});
+          if (!baseFactory) throw new Error('原生 AgentFactory 尚未就绪。');
+          return baseFactory.resume(ownerCtx, options);
+        }
+
+        let detachSession: (() => void) | undefined;
+        let detachAgent: (() => void) | undefined;
+        try {
+          session = sessions.prepare(resumeSessionId, {
+            seed: coldEvents,
+            meta: handle.header ? structuredClone(handle.header) : { cwd: process.cwd() },
+            ...(handle.inheritedEventCount !== undefined ? { inheritedEventCount: handle.inheritedEventCount } : {}),
+            ...(eventState !== undefined ? { eventState } : {}),
+          });
+
+          const adapter = adapters.get(ext.harness)!;
+          const bound =
+            ext.nexus && ext.peer
+              ? { nexus: ext.nexus, peer: ext.peer }
+              : await coordinator.ensureSessionBoundToNexus({
+                  sessionId: resumeSessionId,
+                  alias: `${ext.harness}-${resumeSessionId.slice(-4)}`,
+                  harness: ext.harness,
+                  cwd: session.header.cwd ?? process.cwd(),
+                });
+
+          const agent = new ExternalHarnessAgent(
+            ctx,
+            loader,
+            coordinator,
+            adapter,
+            bound.nexus,
+            bound.peer,
+            session,
+            (options.agentOptions as Record<string, unknown> | undefined) ?? {},
+            undefined,
+            log,
+          );
+
+          detachSession = sessions.enter(session);
+          sessions.announce(session);
+
+          if (typeof options.setup === 'function') {
+            const commitObj = await (
+              options.setup as (c: HostCordisContext, a?: DshAgentLike) => Promise<{ commit?(): void } | void>
+            )(agent.ctx, agent);
+            commitObj?.commit?.();
+          }
+
+          detachAgent = agents.enter(agent, ownerCtx.agent);
+          await agents.announce(agent, 'resume', signal);
+          if (agents.announce.length <= 1) {
+            ctx.emit?.('agent/session-start', { agent, source: 'resume' });
+          }
+          coordinator.registerLiveHost(bound.nexus, bound.peer, agent);
+
+          return {
+            agent,
+            dispose: async () => {
+              managedHandles.delete(resumeSessionId);
+              coordinator.unregisterLiveHost(resumeSessionId);
+              await agent.dispose();
+              await handle.close().catch((err) => {
+                log.warn(`关闭恢复持久化句柄 ${resumeSessionId} 失败: ${String(err)}`);
+              });
+              detachAgent?.();
+              detachSession?.();
+            },
+          };
+        } catch (error) {
+          detachAgent?.();
+          detachSession?.();
+          await handle.close().catch(() => {});
+          throw error;
+        }
+      }
+
+      if (!persistence.prepare) {
+        throw new Error('当前 sessionPersistence 不支持 open() 或 prepare()，无法冷恢复会话。');
       }
 
       const prep = await persistence.prepare(resumeSessionId);
@@ -185,16 +341,22 @@ export function installCompositeAgentFactory(params: {
         log,
       );
 
+      let detachSession: (() => void) | undefined;
+      let detachAgent: (() => void) | undefined;
       try {
+        detachSession = sessions.enter(prep.session);
+        sessions.announce(prep.session);
         if (typeof options.setup === 'function') {
-          const commitObj = await (options.setup as (c: HostCordisContext) => Promise<{ commit?(): void } | void>)(agent.ctx);
+          const commitObj = await (
+            options.setup as (c: HostCordisContext, a?: DshAgentLike) => Promise<{ commit?(): void } | void>
+          )(agent.ctx, agent);
           commitObj?.commit?.();
         }
-        const detachSession = sessions.enter(prep.session);
-        const detachAgent = agents.enter(agent, ownerCtx.agent);
-        sessions.announce(prep.session);
-        agents.announce(agent);
-        ctx.emit?.('agent/session-start', { agent, source: 'resume' });
+        detachAgent = agents.enter(agent, ownerCtx.agent);
+        await agents.announce(agent, 'resume', signal);
+        if (agents.announce.length <= 1) {
+          ctx.emit?.('agent/session-start', { agent, source: 'resume' });
+        }
         coordinator.registerLiveHost(bound.nexus, bound.peer, agent);
         prep[Symbol.dispose]();
 
@@ -204,11 +366,13 @@ export function installCompositeAgentFactory(params: {
             managedHandles.delete(resumeSessionId);
             coordinator.unregisterLiveHost(resumeSessionId);
             await agent.dispose();
-            detachAgent();
-            detachSession();
+            detachAgent?.();
+            detachSession?.();
           },
         };
       } catch (error) {
+        detachAgent?.();
+        detachSession?.();
         prep[Symbol.dispose]();
         throw error;
       }
@@ -230,11 +394,29 @@ export function installCompositeAgentFactory(params: {
     { id: '@dsh-plugin/dsh-nexus:composite-factory', owner: ctx },
   );
 
-  const rawRegistry = agents as unknown as { factory?: DshAgentFactoryLike };
-  if (rawRegistry.factory && rawRegistry.factory !== compositeFactory) {
-    baseFactory = rawRegistry.factory;
-    rawRegistry.factory = compositeFactory;
+  const rawRegistry = agents as unknown as { factory?: DshAgentFactoryLike | BoxedAgentFactory };
+  if (rawRegistry.factory) {
+    if (isBoxedAgentFactory(rawRegistry.factory)) {
+      if (rawRegistry.factory.target !== compositeFactory) {
+        wasBoxedFactory = true;
+        baseFactory = rawRegistry.factory.target;
+        rawRegistry.factory = { target: compositeFactory };
+      }
+    } else if (rawRegistry.factory !== compositeFactory) {
+      baseFactory = rawRegistry.factory;
+      rawRegistry.factory = compositeFactory;
+    }
   }
+
+  const offAgentStatus = ctx.on?.(
+    'agent/status',
+    (payload: { agent?: DshAgentLike; status?: 'idle' | 'running' }) => {
+      if (payload?.agent?.id && (payload.status === 'idle' || payload.status === 'running')) {
+        coordinator.reportNativePeerStatus(payload.agent.id, payload.status);
+      }
+    },
+    { global: true },
+  );
 
   const mountPresetSetup = (presetId: string) => async (agentCtx: HostCordisContext) => {
     const presets = loader.services.get('agentPresets') as DshAgentPresetsServiceLike | undefined;
@@ -262,7 +444,7 @@ export function installCompositeAgentFactory(params: {
       const handle = await agents.create({
         sessionId: peer.peerId,
         meta: {
-          cwd: nexus.cwd,
+          cwd: resolve(nexus.cwd),
           agentPreset: presetId,
           ...(parentSessionId ? { parentSession: parentSessionId } : {}),
           ...(seedLength !== undefined ? { seedLength } : {}),
@@ -295,7 +477,7 @@ export function installCompositeAgentFactory(params: {
         log.warn(`冷恢复节点 ${peer.alias} (${peer.peerId}) 失败，尝试重新创建会话: ${String(err)}`);
         const created = await agents.create({
           sessionId: peer.peerId,
-          meta: { cwd: nexus.cwd, agentPreset: presetId },
+          meta: { cwd: resolve(nexus.cwd), agentPreset: presetId },
           agentOptions: { ...(peer.model ? { model: peer.model } : {}) },
           ...(peer.harness === 'dsh-native' ? { setup: mountPresetSetup(presetId) } : {}),
         });
@@ -305,16 +487,25 @@ export function installCompositeAgentFactory(params: {
 
     readSessionEvents: async (sessionId) => {
       const live = sessions.get(sessionId);
-      if (live) return live.events;
+      if (live) return getSessionEvents(live);
       const persistence = loader.services.get('sessionPersistence') as DshSessionPersistenceLike | undefined;
+      if (persistence?.open) {
+        const handle = await persistence.open(sessionId, 'read');
+        try {
+          const readRes = await handle.read(0);
+          return [...readRes.events];
+        } finally {
+          await handle.close().catch(() => {});
+        }
+      }
       if (persistence?.read) {
         const persisted = await persistence.read(sessionId);
         return persisted.events;
       }
-      if (persistence) {
+      if (persistence?.prepare) {
         const prep = await persistence.prepare(sessionId);
         try {
-          return [...prep.session.events];
+          return [...getSessionEvents(prep.session)];
         } finally {
           prep[Symbol.dispose]();
         }
@@ -324,9 +515,14 @@ export function installCompositeAgentFactory(params: {
   });
 
   return () => {
+    offAgentStatus?.();
     patchHandle.dispose();
-    if (rawRegistry.factory === compositeFactory && baseFactory) {
-      rawRegistry.factory = baseFactory;
+    if (baseFactory) {
+      if (wasBoxedFactory && isBoxedAgentFactory(rawRegistry.factory) && rawRegistry.factory.target === compositeFactory) {
+        rawRegistry.factory = { target: baseFactory };
+      } else if (!wasBoxedFactory && rawRegistry.factory === compositeFactory) {
+        rawRegistry.factory = baseFactory;
+      }
     }
     for (const handle of managedHandles.values()) {
       void handle.dispose().catch((err) => log.warn(`卸载时释放 AgentHandle 失败: ${String(err)}`));
@@ -372,9 +568,9 @@ function wrapAgentAsPeerHost(agent: DshAgentLike, handle?: DshAgentHandle): Peer
       agent.cancel({ kind: 'user' });
       await agent.whenIdle();
     },
-    readEvents: () => agent.session.events,
+    readEvents: () => getSessionEvents(agent.session),
     readTranscriptSummary: (cursor = 0, detail = 'summary') => {
-      const events = agent.session.events as readonly SessionEventLike[];
+      const events = getSessionEvents(agent.session);
       const slice = events.filter((e) => e.seq >= cursor);
       const texts: string[] = [];
       const files = new Set<string>();
