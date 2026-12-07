@@ -691,4 +691,131 @@ describe('DSH 0.2.2 AgentFactory 代理、snapshotEvents、persistence.open 与�
     }
     await cleanup();
   });
+
+  it('composite-factory 为 dsh-native 注入 agentDefaultModel 且分叉传入 isSeeded 与 inheritedEventCount', async () => {
+    const { coordinator, messageBus } = createTestCoordinator(
+      'dshn-default-model',
+      new Map([['dsh-native', new DshNativeAdapter()]]),
+    );
+
+    const capturedCreates: Array<Record<string, unknown>> = [];
+    const sessionEvents = new Map<string, Array<{ type: string; seq: number; data: Record<string, unknown> }>>();
+
+    const makeMockAgent = (id: string) => ({
+      id,
+      options: {},
+      session: {
+        id,
+        seq: sessionEvents.get(id)?.length ?? 0,
+        snapshotEvents: () => sessionEvents.get(id) ?? [],
+        header: { id, cwd: '/tmp' },
+        append: () => ({ seq: 0 }),
+      },
+      inbox: {},
+      status: 'idle' as const,
+      ctx: {} as HostCordisContext,
+      cancel: () => {},
+      whenIdle: async () => {},
+      runMaintenance: async <T>(t: (s: AbortSignal) => Promise<T>) => t(new AbortController().signal),
+      send: () => {},
+      followup: () => {},
+      steer: () => {},
+      inject: () => {},
+    });
+
+    const mockRegistry = {
+      setFactory: () => () => {},
+      async create(opts: Record<string, unknown>) {
+        capturedCreates.push(opts);
+        const sid = String(opts.sessionId);
+        if (Array.isArray(opts.seed)) {
+          sessionEvents.set(sid, [...(opts.seed as any[])]);
+        } else if (!sessionEvents.has(sid)) {
+          sessionEvents.set(sid, []);
+        }
+        return { agent: makeMockAgent(sid), dispose: async () => {} };
+      },
+      async resume() {
+        throw new Error('unused');
+      },
+      get: (id: string) => (sessionEvents.has(id) ? makeMockAgent(id) : undefined),
+    };
+
+    const services: Record<string, unknown> = {
+      agents: mockRegistry,
+      sessions: {
+        prepare: () => ({ id: 'unused', seq: 0, append: () => ({ seq: 0 }) }),
+        enter: () => () => {},
+        announce: () => {},
+        get: () => undefined,
+        list: () => [],
+      },
+      agentDefaultModel: {
+        currentSelection: () => ({
+          provider: 'test-prov',
+          model: 'test-model',
+          reasoningEffort: 'high',
+        }),
+      },
+    };
+
+    const fakeLoader = {
+      services: { get: (k: string) => services[k] },
+      patch: { method: () => ({ dispose() {} }) },
+    } as unknown as HostAPI;
+
+    const uninstall = installCompositeAgentFactory({
+      ctx: { on: () => () => {} } as HostCordisContext,
+      loader: fakeLoader,
+      coordinator,
+      adapters: new Map([['dsh-native', new DshNativeAdapter()]]),
+      log: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+
+    const { nexus, initialPeer } = await coordinator.createNexus({
+      name: 'DefaultModelMesh',
+      cwd: '/tmp',
+      initialPeer: { alias: 'lead', harness: 'dsh-native', role: 'lead' },
+    });
+    assert.deepEqual(capturedCreates[0].agentOptions, {
+      provider: 'test-prov',
+      model: 'test-model',
+      reasoningEffort: 'high',
+    });
+
+    // 显式指定 "provider/model" 覆盖默认值
+    await coordinator.spawnPeer(undefined, nexus.id, {
+      alias: 'custom',
+      harness: 'dsh-native',
+      role: 'dev',
+      model: 'custom-prov/custom-model',
+    });
+    assert.deepEqual(capturedCreates[1].agentOptions, {
+      provider: 'custom-prov',
+      model: 'custom-model',
+      reasoningEffort: 'high',
+    });
+
+    // 分叉传入 seed + inheritedEventCount + meta.isSeeded，且不含非法 meta.seedLength
+    sessionEvents.set(initialPeer.peerId, [
+      { type: 'turn/start', seq: 0, data: { turn: 1 } },
+      { type: 'user/message', seq: 1, data: { id: 'u1', role: 'user', content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } } },
+      { type: 'turn/end', seq: 2, data: { turn: 1, reason: { kind: 'completed' } } },
+    ]);
+    await coordinator.forkPeer(undefined, nexus.id, {
+      fromPeer: initialPeer.peerId,
+      alias: 'forked',
+      prompt: 'follow up',
+    });
+    const forkCreate = capturedCreates[2];
+    const forkMeta = forkCreate.meta as Record<string, unknown>;
+    assert.equal(forkMeta.isSeeded, true);
+    assert.equal('seedLength' in forkMeta, false);
+    assert.equal(forkCreate.inheritedEventCount, 3);
+    assert.equal((forkCreate.seed as unknown[]).length, 3);
+
+    uninstall();
+    await coordinator.dispose();
+    messageBus.dispose();
+  });
 });

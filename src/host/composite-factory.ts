@@ -431,6 +431,34 @@ export function installCompositeAgentFactory(params: {
     }
   };
 
+  const buildAgentOptions = (peer: PeerRecord): Record<string, unknown> => {
+    if (peer.harness !== 'dsh-native') {
+      return { ...(peer.model ? { model: peer.model } : {}) };
+    }
+    const defaults = loader.services.get('agentDefaultModel') as
+      | { currentSelection?(): { provider?: string; model?: string; reasoningEffort?: string } }
+      | undefined;
+    const def = defaults?.currentSelection?.();
+    let provider = def?.provider;
+    let model = def?.model;
+    if (peer.model && peer.model.trim()) {
+      const trimmed = peer.model.trim();
+      const slashIdx = trimmed.indexOf('/');
+      if (slashIdx > 0 && slashIdx < trimmed.length - 1) {
+        provider = trimmed.slice(0, slashIdx);
+        model = trimmed.slice(slashIdx + 1);
+      } else {
+        model = trimmed;
+      }
+    }
+    const reasoningEffort = peer.reasoningEffort ?? def?.reasoningEffort;
+    return {
+      ...(provider ? { provider } : {}),
+      ...(model ? { model } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+    };
+  };
+
   const trackAndWrap = (peerId: string, handle: DshAgentHandle): PeerRuntimeHost => {
     const trackedHandle: DshAgentHandle = {
       agent: handle.agent,
@@ -447,18 +475,18 @@ export function installCompositeAgentFactory(params: {
   coordinator.attachHostBridge({
     createPeerSession: async ({ nexus, peer, seedEvents, parentSessionId, seedLength }) => {
       const presetId = NEXUS_PRESET_IDS[peer.harness];
+      const hasSeed = Array.isArray(seedEvents) && seedEvents.length > 0;
+      const inheritedCount = hasSeed ? (seedLength ?? seedEvents.length) : undefined;
       const handle = await agents.create({
         sessionId: peer.peerId,
         meta: {
           cwd: resolve(nexus.cwd),
           agentPreset: presetId,
           ...(parentSessionId ? { parentSession: parentSessionId } : {}),
-          ...(seedLength !== undefined ? { seedLength } : {}),
+          ...(hasSeed ? { isSeeded: true } : {}),
         },
-        ...(seedEvents ? { seed: seedEvents } : {}),
-        agentOptions: {
-          ...(peer.model ? { model: peer.model } : {}),
-        },
+        ...(hasSeed ? { seed: seedEvents, inheritedEventCount: inheritedCount } : {}),
+        agentOptions: buildAgentOptions(peer),
         ...(peer.harness === 'dsh-native' ? { setup: mountPresetSetup(presetId) } : {}),
       });
       return trackAndWrap(peer.peerId, handle);
@@ -473,9 +501,7 @@ export function installCompositeAgentFactory(params: {
       try {
         const resumed = await agents.resume({
           resumeSessionId: peer.peerId,
-          agentOptions: {
-            ...(peer.model ? { model: peer.model } : {}),
-          },
+          agentOptions: buildAgentOptions(peer),
           ...(peer.harness === 'dsh-native' ? { setup: mountPresetSetup(presetId) } : {}),
         });
         return trackAndWrap(peer.peerId, resumed);
@@ -484,7 +510,7 @@ export function installCompositeAgentFactory(params: {
         const created = await agents.create({
           sessionId: peer.peerId,
           meta: { cwd: resolve(nexus.cwd), agentPreset: presetId },
-          agentOptions: { ...(peer.model ? { model: peer.model } : {}) },
+          agentOptions: buildAgentOptions(peer),
           ...(peer.harness === 'dsh-native' ? { setup: mountPresetSetup(presetId) } : {}),
         });
         return trackAndWrap(peer.peerId, created);
