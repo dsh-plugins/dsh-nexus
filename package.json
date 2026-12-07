@@ -1,6 +1,6 @@
 {
   "name": "@dsh-plugin/dsh-nexus",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "DSH 平级网状多 Agent 编排器：以原生运行时协同驱动 DeepSeek、Codex、Antigravity 与 Claude Code，统一调度与分叉并在原生对话中完整呈现。",
   "type": "module",
   "license": "MIT",
