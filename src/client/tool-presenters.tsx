@@ -1,6 +1,10 @@
 import * as React from 'react';
 import { Icon } from '@dsh-plugin/dsh-loader/client';
-import { extractToolArgsRaw, extractToolResultText } from './client-helpers.js';
+import {
+  extractToolArgsRaw,
+  extractToolResultText,
+  formatToolDisplayTitle,
+} from './client-helpers.js';
 
 /** DSH `dsh-client-ui-tool` 实际传入的准备中/运行中调用或已结算结果节点。 */
 export interface DshPreparingToolCall {
@@ -35,7 +39,7 @@ export interface ToolViewOwnerProps {
 
 /**
  * 为 8 个 `nexus_*` 工具提供原生结构化折叠卡片，
- * 其中 `nexus_spawn_peer` 与 `nexus_fork_peer` 自动提取返回中的 `peerId` 渲染「打开该节点对话」快捷按钮。
+ * 其中 `nexus_spawn_peer` 与 `nexus_fork_peer` 自动提取返回中的 `peerId` 渲染「打开对话」快捷动作。
  */
 export function NexusToolCard({
   toolName,
@@ -61,25 +65,47 @@ export function NexusToolCard({
     parsedResult && typeof parsedResult.peerId === 'string' ? parsedResult.peerId : undefined;
   const targetAlias =
     parsedResult && typeof parsedResult.alias === 'string' ? parsedResult.alias : undefined;
+  const displayTitle = formatToolDisplayTitle(toolName);
 
   return (
     <div className="dshn-tool-card">
       <div className="dshn-tool-head">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+        <div className="dshn-tool-title-row">
           <Icon name={toolName === 'nexus_fork_peer' ? 'GitBranch' : 'Apps'} size={14} />
-          <span>{toolName}</span>
-          {targetAlias && <span className="dshn-badge accent">{targetAlias}</span>}
+          <span className="dshn-tool-title">{displayTitle}</span>
+          {displayTitle !== toolName && (
+            <span className="dshn-sub">{toolName}</span>
+          )}
+          {targetAlias && (
+            <>
+              <span className="dshn-meta-sep">·</span>
+              <span className="dshn-inline-accent">{targetAlias}</span>
+            </>
+          )}
           {parsedResult?.forkMode ? (
-            <span className="dshn-badge">{String(parsedResult.forkMode)}</span>
+            <>
+              <span className="dshn-meta-sep">·</span>
+              <span className="dshn-sub">{String(parsedResult.forkMode)}</span>
+            </>
           ) : null}
-          {!isResult && <span className="dshn-badge">执行中…</span>}
-          {isError && <span className="dshn-badge" style={{ color: '#ef4444' }}>失败</span>}
+          {!isResult && (
+            <>
+              <span className="dshn-meta-sep">·</span>
+              <span className="dshn-inline-status in_progress">执行中…</span>
+            </>
+          )}
+          {isError && (
+            <>
+              <span className="dshn-meta-sep">·</span>
+              <span className="dshn-inline-status error">执行失败</span>
+            </>
+          )}
         </div>
         <div className="dshn-actions">
           {targetPeerId && (
             <button
               type="button"
-              className="dshn-btn primary"
+              className="dshn-tool-action-link"
               onClick={() => onOpenSession(targetPeerId)}
             >
               打开对话 <Icon name="ChevronRight" size={12} />
@@ -87,10 +113,12 @@ export function NexusToolCard({
           )}
           <button
             type="button"
-            className="dshn-btn"
+            className="dshn-icon-btn"
             onClick={() => setExpanded((v) => !v)}
+            aria-label={expanded ? '收起详情' : '展开详情'}
+            title={expanded ? '收起详情' : '展开详情'}
           >
-            <Icon name={expanded ? 'ChevronUp' : 'ChevronDown'} size={12} />
+            <Icon name={expanded ? 'ChevronUp' : 'ChevronDown'} size={13} />
           </button>
         </div>
       </div>

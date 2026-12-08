@@ -1,8 +1,263 @@
-import type { HarnessAvailability, HarnessId } from '../protocol/types.js';
+import type {
+  HarnessAvailability,
+  HarnessId,
+  HarnessModelCatalog,
+  HarnessModelInfo,
+  ReasoningEffortOption,
+} from '../protocol/types.js';
 
 export const NEXUS_RESOURCE_PREFIX = 'dsh-resource://dsh-nexus/';
 export const NEXUS_MAIN_PANEL_ID = 'dsh-nexus';
 export const HARNESS_ORDER: readonly HarnessId[] = ['dsh-native', 'codex', 'agy-acp', 'claude-code'];
+export const CUSTOM_MODEL_OPTION = '__custom__';
+
+const REASONING_EFFORT_LABELS: Record<string, string> = {
+  none: '关闭 (none)',
+  minimal: '极低 (minimal)',
+  low: '低 (low)',
+  medium: '中 (medium)',
+  high: '高 (high)',
+  xhigh: '极高 (xhigh)',
+  max: '极限 (max)',
+  ultra: '极致 (ultra)',
+};
+
+const REASONING_EFFORT_SHORT_LABELS: Record<string, string> = {
+  none: '关闭',
+  minimal: '极低',
+  low: '低',
+  medium: '中',
+  high: '高',
+  xhigh: '极高',
+  max: '极限',
+  ultra: '极致',
+};
+
+const TOOL_DISPLAY_TITLES: Record<string, string> = {
+  nexus_list_peers: '查看协作节点',
+  nexus_spawn_peer: '添加平级节点',
+  nexus_fork_peer: '分叉节点上下文',
+  nexus_send: '发送协作消息',
+  nexus_wait: '等待节点完成',
+  nexus_read_peer: '读取节点记录',
+  nexus_board: '操作共享黑板',
+  nexus_control_peer: '控制节点状态',
+};
+
+export function formatHarnessShortName(id: HarnessId): string {
+  switch (id) {
+    case 'dsh-native':
+      return 'DeepSeek';
+    case 'codex':
+      return 'Codex';
+    case 'agy-acp':
+      return 'Antigravity';
+    case 'claude-code':
+      return 'Claude';
+    default:
+      return id;
+  }
+}
+
+export function formatPeerStatusLabel(status: string): string {
+  switch (status) {
+    case 'running':
+      return '运行中';
+    case 'idle':
+      return '空闲';
+    case 'waiting_approval':
+      return '待审批';
+    case 'error':
+      return '异常';
+    case 'initializing':
+      return '启动中';
+    case 'closed':
+      return '已归档';
+    default:
+      return status;
+  }
+}
+
+export function formatReasoningEffortShortLabel(effort: string | ReasoningEffortOption): string {
+  const id = typeof effort === 'string' ? effort : effort.id;
+  const customName = typeof effort === 'string' ? undefined : effort.name?.trim();
+  if (customName && customName.toLowerCase() !== id.toLowerCase()) {
+    return customName;
+  }
+  return REASONING_EFFORT_SHORT_LABELS[id.toLowerCase()] ?? id;
+}
+
+export function formatTaskStatusLabel(status: string): string {
+  switch (status) {
+    case 'open':
+      return '待处理';
+    case 'in_progress':
+      return '进行中';
+    case 'done':
+      return '已完成';
+    case 'blocked':
+      return '已阻塞';
+    default:
+      return status;
+  }
+}
+
+export function formatToolDisplayTitle(toolName: string): string {
+  return TOOL_DISPLAY_TITLES[toolName] ?? toolName;
+}
+
+export function computeEdgeSegment(
+  from: { x: number; y: number },
+  to: { x: number; y: number },
+  nodeRadius: number,
+  curveOffset = 0,
+): { d: string; x1: number; y1: number; x2: number; y2: number } | null {
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  const dist = Math.hypot(dx, dy);
+  if (dist <= nodeRadius * 2 + 4) {
+    return null;
+  }
+  const ux = dx / dist;
+  const uy = dy / dist;
+  const nx = -uy;
+  const ny = ux;
+  const pad = nodeRadius + 5;
+  const x1 = Number((from.x + ux * pad).toFixed(1));
+  const y1 = Number((from.y + uy * pad).toFixed(1));
+  const x2 = Number((to.x - ux * pad).toFixed(1));
+  const y2 = Number((to.y - uy * pad).toFixed(1));
+  if (curveOffset !== 0) {
+    const cx = Number(((x1 + x2) / 2 + nx * curveOffset).toFixed(1));
+    const cy = Number(((y1 + y2) / 2 + ny * curveOffset).toFixed(1));
+    return {
+      d: `M ${x1} ${y1} Q ${cx} ${cy} ${x2} ${y2}`,
+      x1,
+      y1,
+      x2,
+      y2,
+    };
+  }
+  return {
+    d: `M ${x1} ${y1} L ${x2} ${y2}`,
+    x1,
+    y1,
+    x2,
+    y2,
+  };
+}
+
+export function formatReasoningEffortLabel(effort: string | ReasoningEffortOption): string {
+  const id = typeof effort === 'string' ? effort : effort.id;
+  const customName = typeof effort === 'string' ? undefined : effort.name?.trim();
+  if (customName && customName.toLowerCase() !== id.toLowerCase()) {
+    return `${customName} (${id})`;
+  }
+  return REASONING_EFFORT_LABELS[id.toLowerCase()] ?? id;
+}
+
+export function formatModelOptionLabel(model: HarnessModelInfo): string {
+  return `${model.name}${model.name !== model.id ? ` · ${model.id}` : ''}${model.isDefault ? '（默认）' : ''}`;
+}
+
+export function groupModelsByProvider(models: readonly HarnessModelInfo[]): {
+  grouped: boolean;
+  groups: Array<{ provider: string; models: HarnessModelInfo[] }>;
+} {
+  const hasProviders = models.some((m) => Boolean(m.provider && m.provider.trim()));
+  if (!hasProviders) {
+    return {
+      grouped: false,
+      groups: [{ provider: '', models: [...models] }],
+    };
+  }
+  const byProvider = new Map<string, HarnessModelInfo[]>();
+  for (const model of models) {
+    const key = model.provider?.trim() || '其他';
+    const list = byProvider.get(key) ?? [];
+    list.push(model);
+    byProvider.set(key, list);
+  }
+  return {
+    grouped: true,
+    groups: [...byProvider.entries()].map(([provider, items]) => ({
+      provider,
+      models: items,
+    })),
+  };
+}
+
+function extractModelEffortOptions(model: HarnessModelInfo): ReasoningEffortOption[] {
+  if (model.reasoningEffortOptions && model.reasoningEffortOptions.length > 0) {
+    return [...model.reasoningEffortOptions];
+  }
+  if (model.reasoningEfforts && model.reasoningEfforts.length > 0) {
+    return model.reasoningEfforts.map((id) => ({ id }));
+  }
+  return [];
+}
+
+function mergeUniqueEffortOptions(models: readonly HarnessModelInfo[]): ReasoningEffortOption[] {
+  const seen = new Set<string>();
+  const out: ReasoningEffortOption[] = [];
+  for (const model of models) {
+    for (const opt of extractModelEffortOptions(model)) {
+      if (seen.has(opt.id)) continue;
+      seen.add(opt.id);
+      out.push(opt);
+    }
+  }
+  return out;
+}
+
+export function resolveModelEffortState(
+  catalog: HarnessModelCatalog | undefined,
+  selectedModelValue: string,
+): {
+  activeModel?: HarnessModelInfo;
+  options: ReasoningEffortOption[];
+  defaultEffort?: string;
+} {
+  if (!catalog) {
+    return { activeModel: undefined, options: [], defaultEffort: undefined };
+  }
+
+  if (selectedModelValue === CUSTOM_MODEL_OPTION) {
+    return {
+      activeModel: undefined,
+      options: mergeUniqueEffortOptions(catalog.models),
+      defaultEffort: catalog.defaultReasoningEffort,
+    };
+  }
+
+  if (selectedModelValue === '') {
+    const defaultModel =
+      (catalog.defaultModelId ? catalog.models.find((m) => m.id === catalog.defaultModelId) : undefined)
+      ?? catalog.models.find((m) => m.isDefault);
+    if (defaultModel) {
+      return {
+        activeModel: defaultModel,
+        options: extractModelEffortOptions(defaultModel),
+        defaultEffort: defaultModel.defaultReasoningEffort ?? catalog.defaultReasoningEffort,
+      };
+    }
+    return {
+      activeModel: undefined,
+      options: mergeUniqueEffortOptions(catalog.models),
+      defaultEffort: catalog.defaultReasoningEffort,
+    };
+  }
+
+  const found = catalog.models.find((m) => m.id === selectedModelValue);
+  if (!found) {
+    return { activeModel: undefined, options: [], defaultEffort: undefined };
+  }
+  return {
+    activeModel: found,
+    options: extractModelEffortOptions(found),
+    defaultEffort: found.defaultReasoningEffort ?? catalog.defaultReasoningEffort,
+  };
+}
 
 export function isHarnessSelectable(id: HarnessId, harnesses: readonly HarnessAvailability[]): boolean {
   const probe = harnesses.find((h) => h.harness === id);

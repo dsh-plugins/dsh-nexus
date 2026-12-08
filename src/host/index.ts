@@ -21,7 +21,10 @@ import {
   PACKAGE_NAME,
   type HarnessAdapter,
   type HarnessId,
+  type HarnessModelCatalog,
+  type HarnessModelInfo,
   type PluginRuntimeConfig,
+  type ReasoningEffortOption,
 } from '../protocol/types.js';
 import { installCompositeAgentFactory } from './composite-factory.js';
 import type { DshToolsRegistryLike, HostCordisContext } from './dsh-types.js';
@@ -166,6 +169,168 @@ function resolveDshHome(): string {
   return resolve(envHome.replace(/^~(?=[\\/]|$)/, homedir()));
 }
 
+interface DshLlmProviderLike {
+  id: string;
+  name?: string;
+}
+
+interface DshLlmModelLike {
+  id: string;
+  name?: string;
+  description?: string;
+}
+
+interface DshLlmResolvedInfoLike {
+  reasoning?: {
+    efforts?: Array<{ id: string; name?: string; description?: string }>;
+    defaultEffort?: string;
+  };
+}
+
+interface DshLlmServiceLike {
+  listProviders?(): DshLlmProviderLike[] | Promise<DshLlmProviderLike[]>;
+  listModels?(providerId?: string): DshLlmModelLike[] | Promise<DshLlmModelLike[]>;
+  resolveModelInfo?(providerId: string, modelId: string): DshLlmResolvedInfoLike | Promise<DshLlmResolvedInfoLike>;
+}
+
+const DSH_NATIVE_FALLBACK_MODELS: readonly HarnessModelInfo[] = [
+  { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+  { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' },
+];
+
+export async function discoverDshNativeModels(
+  loader: HostAPI,
+  log?: { warn(msg: string): void },
+): Promise<HarnessModelCatalog> {
+  const llm = loader.services.get('llm') as DshLlmServiceLike | undefined;
+  const agentDefaultModel = loader.services.get('agentDefaultModel') as
+    | { currentSelection?(): { provider?: string; model?: string; reasoningEffort?: string } }
+    | undefined;
+  const defaultSel = agentDefaultModel?.currentSelection?.();
+
+  if (typeof llm?.listProviders === 'function' && typeof llm?.listModels === 'function') {
+    const models: HarnessModelInfo[] = [];
+    const warnings: string[] = [];
+    let defaultModelId: string | undefined;
+    let defaultReasoningEffort = defaultSel?.reasoningEffort;
+
+    try {
+      const providers = await Promise.resolve(llm.listProviders());
+      for (const provider of providers ?? []) {
+        if (!provider?.id) continue;
+        try {
+          const rawModels = await Promise.resolve(llm.listModels(provider.id));
+          for (const rawModel of rawModels ?? []) {
+            if (!rawModel?.id) continue;
+            const resolved =
+              typeof llm.resolveModelInfo === 'function'
+                ? await Promise.resolve(llm.resolveModelInfo(provider.id, rawModel.id)).catch(() => undefined)
+                : undefined;
+
+            const effortOptions: ReasoningEffortOption[] = Array.isArray(resolved?.reasoning?.efforts)
+              ? resolved!.reasoning!.efforts
+                  .filter((e): e is { id: string; name?: string; description?: string } => Boolean(e?.id))
+                  .map((e) => ({
+                    id: e.id,
+                    ...(typeof e.name === 'string' && e.name ? { name: e.name } : {}),
+                    ...(typeof e.description === 'string' && e.description ? { description: e.description } : {}),
+                  }))
+              : [];
+            const fullId = `${provider.id}/${rawModel.id}`;
+            const isDefault = Boolean(defaultSel?.provider === provider.id && defaultSel?.model === rawModel.id);
+            const resolvedDefaultEffort =
+              typeof resolved?.reasoning?.defaultEffort === 'string' && resolved.reasoning.defaultEffort
+                ? resolved.reasoning.defaultEffort
+                : undefined;
+
+            if (isDefault) {
+              defaultModelId = fullId;
+              defaultReasoningEffort = defaultSel?.reasoningEffort ?? resolvedDefaultEffort;
+            }
+
+            models.push({
+              id: fullId,
+              name: typeof rawModel.name === 'string' && rawModel.name ? rawModel.name : rawModel.id,
+              provider: typeof provider.name === 'string' && provider.name ? provider.name : provider.id,
+              ...(typeof rawModel.description === 'string' && rawModel.description
+                ? { description: rawModel.description }
+                : {}),
+              ...(isDefault ? { isDefault: true } : {}),
+              ...(effortOptions.length > 0
+                ? {
+                    reasoningEfforts: effortOptions.map((e) => e.id),
+                    reasoningEffortOptions: effortOptions,
+                  }
+                : {}),
+              ...(resolvedDefaultEffort ? { defaultReasoningEffort: resolvedDefaultEffort } : {}),
+            });
+          }
+        } catch (err) {
+          const msg = `${provider.name || provider.id}: ${err instanceof Error ? err.message : String(err)}`;
+          warnings.push(msg);
+          log?.warn(`读取 DSH Provider 模型列表失败 (${msg})`);
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      warnings.push(msg);
+      log?.warn(`读取 DSH Providers 失败: ${msg}`);
+    }
+
+    if (models.length > 0) {
+      return {
+        harness: 'dsh-native',
+        models,
+        ...(defaultModelId ? { defaultModelId } : {}),
+        ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
+        source: 'live',
+        ...(warnings.length > 0 ? { warning: warnings.join('; ') } : {}),
+      };
+    }
+
+    return {
+      harness: 'dsh-native',
+      models: [...DSH_NATIVE_FALLBACK_MODELS],
+      ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
+      source: 'fallback',
+      ...(warnings.length > 0 ? { warning: warnings.join('; ') } : {}),
+    };
+  }
+
+  if (typeof llm?.listModels === 'function') {
+    try {
+      const rawList = await Promise.resolve(llm.listModels());
+      if (Array.isArray(rawList) && rawList.length > 0) {
+        const models: HarnessModelInfo[] = rawList
+          .filter((m): m is DshLlmModelLike => Boolean(m?.id))
+          .map((m) => ({
+            id: m.id,
+            name: typeof m.name === 'string' && m.name ? m.name : m.id,
+            ...(typeof m.description === 'string' && m.description ? { description: m.description } : {}),
+            ...(defaultSel?.model === m.id ? { isDefault: true } : {}),
+          }));
+        const def = models.find((m) => m.isDefault);
+        return {
+          harness: 'dsh-native',
+          models,
+          ...(def ? { defaultModelId: def.id } : {}),
+          ...(defaultSel?.reasoningEffort ? { defaultReasoningEffort: defaultSel.reasoningEffort } : {}),
+          source: 'live',
+        };
+      }
+    } catch (err) {
+      log?.warn(`读取遗留 DSH 模型列表失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  return {
+    harness: 'dsh-native',
+    models: [...DSH_NATIVE_FALLBACK_MODELS],
+    ...(defaultSel?.reasoningEffort ? { defaultReasoningEffort: defaultSel.reasoningEffort } : {}),
+    source: 'fallback',
+  };
+}
+
 export async function startNexusHost(ctx: HostCordisContext): Promise<void> {
   const loader = (ctx.dshLoader ?? ctx.get('dshLoader')) as HostAPI;
   if (!loader) {
@@ -247,16 +412,7 @@ export async function startNexusHost(ctx: HostCordisContext): Promise<void> {
   const adapters = new Map<HarnessId, HarnessAdapter>();
   adapters.set(
     'dsh-native',
-    new DshNativeAdapter(async () => {
-      const llm = loader.services.get('llm') as { listModels?(): Array<{ id: string; name?: string }> } | undefined;
-      const list = llm?.listModels?.() ?? [];
-      return list.length > 0
-        ? list.map((m) => ({ id: m.id, name: m.name ?? m.id }))
-        : [
-            { id: 'deepseek-chat', name: 'DeepSeek Chat' },
-            { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' },
-          ];
-    }),
+    new DshNativeAdapter(() => discoverDshNativeModels(loader, log)),
   );
   adapters.set(
     'codex',

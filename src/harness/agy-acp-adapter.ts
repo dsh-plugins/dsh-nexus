@@ -7,10 +7,12 @@ import type {
   HarnessAvailability,
   HarnessCapabilities,
   HarnessLaunchSpec,
+  HarnessModelCatalog,
   HarnessModelInfo,
   HarnessSession,
   NormalizedEventSink,
   NormalizedPrompt,
+  ReasoningEffortOption,
 } from '../protocol/types.js';
 import { execCliFile, spawnCli } from './cli-spawn.js';
 import { LineRpcChannel, TailRingBuffer, type JsonRpcMessage } from './line-rpc.js';
@@ -22,6 +24,27 @@ const AGY_WRITE_TOOLS_HINT_REGEX = /\b(write_file|edit_file|replace_file_content
 
 const NEXUS_MCP_TOOL_NAME_REGEX =
   /\bnexus_(?:list_peers|spawn_peer|fork_peer|send|wait|read_peer|board|control_peer)\b/;
+
+const AGY_MODEL_CATALOG_TTL_MS = 60_000;
+
+const FALLBACK_AGY_MODELS: readonly HarnessModelInfo[] = [
+  {
+    id: 'gemini-3-pro',
+    name: 'Gemini 3 Pro',
+    reasoningEfforts: ['low', 'high'],
+    reasoningEffortOptions: [{ id: 'low' }, { id: 'high' }],
+  },
+  {
+    id: 'gemini-3-flash',
+    name: 'Gemini 3 Flash',
+    reasoningEfforts: ['low', 'medium', 'high'],
+    reasoningEffortOptions: [{ id: 'low' }, { id: 'medium' }, { id: 'high' }],
+  },
+  {
+    id: 'claude-sonnet-4-5',
+    name: 'Claude Sonnet 4.5 (AGY)',
+  },
+];
 
 export interface AgyAcpAdapterOptions {
   processLedger: ProcessLedger;
@@ -43,6 +66,8 @@ export interface AgyAcpAdapterOptions {
 export class AgyAcpAdapter implements HarnessAdapter {
   readonly id = 'agy-acp' as const;
   private nativeForkSupported = true;
+  private catalogCache?: { key: string; fetchedAt: number; value: HarnessModelCatalog };
+  private catalogInFlight?: { key: string; promise: Promise<HarnessModelCatalog> };
 
   get capabilities(): HarnessCapabilities {
     return {
@@ -110,12 +135,228 @@ export class AgyAcpAdapter implements HarnessAdapter {
     }
   }
 
-  async listModels(): Promise<HarnessModelInfo[]> {
-    return [
-      { id: 'gemini-3-pro', name: 'Gemini 3 Pro' },
-      { id: 'gemini-3-flash', name: 'Gemini 3 Flash' },
-      { id: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5 (AGY)' },
-    ];
+  async getModelCatalog(options?: { forceRefresh?: boolean }): Promise<HarnessModelCatalog> {
+    const cmd = this.resolveExecutable();
+    const envOverride = this.options.getEnvOverride?.() ?? {};
+    const cacheKey = JSON.stringify([cmd, envOverride]);
+    const now = Date.now();
+    if (
+      !options?.forceRefresh
+      && this.catalogCache
+      && this.catalogCache.key === cacheKey
+      && now - this.catalogCache.fetchedAt < AGY_MODEL_CATALOG_TTL_MS
+    ) {
+      return this.catalogCache.value;
+    }
+
+    if (!options?.forceRefresh && this.catalogInFlight?.key === cacheKey) {
+      return this.catalogInFlight.promise;
+    }
+
+    const runDiscovery = (async (): Promise<HarnessModelCatalog> => {
+      try {
+        const parsed = await this.probeLiveModels(cmd);
+        if (parsed.models.length > 0) {
+          const catalog: HarnessModelCatalog = {
+            harness: this.id,
+            models: parsed.models,
+            ...(parsed.defaultModelId ? { defaultModelId: parsed.defaultModelId } : {}),
+            ...(parsed.defaultReasoningEffort ? { defaultReasoningEffort: parsed.defaultReasoningEffort } : {}),
+            source: 'live',
+          };
+          this.catalogCache = { key: cacheKey, fetchedAt: Date.now(), value: catalog };
+          return catalog;
+        }
+        return {
+          harness: this.id,
+          models: [...FALLBACK_AGY_MODELS],
+          source: 'fallback',
+          warning: 'agy acp 未返回可用模型列表，已回退默认模型列表。',
+        };
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        this.options.log?.warn(`[agy-acp] 实时获取模型列表失败，已回退默认列表：${msg}`);
+        return {
+          harness: this.id,
+          models: [...FALLBACK_AGY_MODELS],
+          source: 'fallback',
+          warning: `实时获取 AGY 模型失败：${msg}`,
+        };
+      }
+    })();
+
+    this.catalogInFlight = { key: cacheKey, promise: runDiscovery };
+    try {
+      return await runDiscovery;
+    } finally {
+      if (this.catalogInFlight?.promise === runDiscovery) {
+        this.catalogInFlight = undefined;
+      }
+    }
+  }
+
+  private async probeLiveModels(cmd: string): Promise<{
+    models: HarnessModelInfo[];
+    defaultModelId?: string;
+    defaultReasoningEffort?: string;
+  }> {
+    const { child } = spawnCli(cmd, ['acp'], {
+      cwd: process.cwd(),
+      env: this.buildEnv(),
+    });
+
+    if (!child.stdin || !child.stdout) {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // ignore kill errors
+      }
+      throw new Error('agy acp 未提供标准输入输出流。');
+    }
+
+    const stderrTail = new TailRingBuffer(20);
+    child.stderr?.on('data', (chunk) => stderrTail.pushChunk(chunk));
+    child.stdin.on('error', () => {});
+
+    let rpc: LineRpcChannel | undefined;
+    let onExit: ((code: number | null, signal: NodeJS.Signals | null) => void) | undefined;
+    let onError: ((err: Error) => void) | undefined;
+
+    try {
+      const earlyExit = new Promise<never>((_resolve, reject) => {
+        onError = (err) => reject(err);
+        onExit = (code, signal) => {
+          const tail = stderrTail.summary();
+          reject(
+            new Error(
+              `agy acp 在返回模型目录前退出 (code=${code ?? 'null'}, signal=${signal ?? 'null'})${tail ? `\n${tail}` : ''}`,
+            ),
+          );
+        };
+        child.once('error', onError);
+        child.once('exit', onExit);
+      });
+
+      rpc = new LineRpcChannel(
+        child.stdout,
+        child.stdin,
+        () => {},
+        (err, line) => {
+          this.options.log?.warn(`[agy-acp] 探测模型时忽略非法 JSON 行: ${err.message} (${line.slice(0, 120)})`);
+        },
+      );
+      await Promise.race([
+        rpc.request(
+          'initialize',
+          {
+            protocolVersion: 1,
+            clientCapabilities: {},
+            clientInfo: { name: 'dsh-nexus', title: 'DSH Nexus Mesh', version: '0.1.0' },
+          },
+          10_000,
+        ),
+        earlyExit,
+      ]);
+
+      const sessionRes = await Promise.race([
+        rpc.request(
+          'session/new',
+          {
+            cwd: process.cwd(),
+            mcpServers: [],
+          },
+          10_000,
+        ),
+        earlyExit,
+      ]);
+
+      const parsed = parseAgyAcpModelCatalog(sessionRes);
+      const sessionId = typeof sessionRes.sessionId === 'string' ? sessionRes.sessionId : undefined;
+      const availableModels = Array.isArray(asRecord(sessionRes.models).availableModels)
+        ? (asRecord(sessionRes.models).availableModels as unknown[])
+        : [];
+      const modelConfig = findAcpConfigOption(sessionRes.configOptions, 'model');
+      const thoughtConfig = findAcpThoughtConfigOption(sessionRes.configOptions);
+
+      // 当 session/new 仅返回 configOptions 而未携带 availableModels 时，切换查询每个基础模型实际的思考强度列表。
+      if (
+        sessionId
+        && availableModels.length === 0
+        && modelConfig
+        && thoughtConfig
+        && parsed.models.length > 1
+        && parsed.models.length <= 12
+      ) {
+        const enriched: HarnessModelInfo[] = [];
+        for (const model of parsed.models) {
+          if (model.id === modelConfig.currentValue) {
+            enriched.push(model);
+            continue;
+          }
+          try {
+            const probeRes = await Promise.race([
+              rpc.request(
+                'session/set_config_option',
+                { sessionId, configId: modelConfig.id, value: model.id },
+                2_000,
+              ),
+              earlyExit,
+            ]);
+            const probeThought = findAcpThoughtConfigOption(probeRes.configOptions);
+            if (probeThought && probeThought.options.length > 0) {
+              enriched.push({
+                ...model,
+                reasoningEfforts: probeThought.options.map((o) => o.value),
+                reasoningEffortOptions: probeThought.options.map((o) => ({
+                  id: o.value,
+                  ...(o.name && o.name !== o.value ? { name: o.name } : {}),
+                  ...(o.description ? { description: o.description } : {}),
+                })),
+                ...(probeThought.currentValue ? { defaultReasoningEffort: probeThought.currentValue } : {}),
+              });
+              continue;
+            }
+          } catch {
+            // 忽略单个模型的思考档位探测失败，回退 initial thought_level
+          }
+          enriched.push(model);
+        }
+        return {
+          ...parsed,
+          models: enriched,
+        };
+      }
+
+      return parsed;
+    } finally {
+      if (onError) child.removeListener('error', onError);
+      if (onExit) child.removeListener('exit', onExit);
+      rpc?.close();
+      try {
+        child.stdin?.end();
+      } catch {
+        // ignore stdin close errors
+      }
+      if (child.exitCode === null && !child.killed) {
+        const killTimer = setTimeout(() => {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // ignore kill errors
+          }
+        }, 300);
+        killTimer.unref?.();
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // ignore kill errors
+        }
+      }
+    }
+  }
+
+  async listModels(options?: { forceRefresh?: boolean }): Promise<HarnessModelInfo[]> {
+    return (await this.getModelCatalog(options)).models;
   }
 
   async openSession(spec: HarnessLaunchSpec, sink: NormalizedEventSink): Promise<HarnessSession> {
@@ -393,8 +634,84 @@ class AgyAcpSession implements HarnessSession {
       }
       this.acpSessionId = sessionId;
       this.sink.emit({ type: 'native-handle', nativeHandle: sessionId });
-      if (typeof sessionRes.model === 'string') {
-        this.sink.emit({ type: 'model-resolved', model: sessionRes.model, provider: 'agy-acp' });
+
+      let resolvedModel = typeof sessionRes.model === 'string' && sessionRes.model
+        ? sessionRes.model
+        : undefined;
+      let latestConfigOptions = sessionRes.configOptions;
+
+      if (this.spec.model || this.spec.reasoningEffort) {
+        const plan = planAgyModelSelection(sessionRes, this.spec.model, this.spec.reasoningEffort);
+        if (plan.modelConfigStep) {
+          try {
+            const setModelRes = await this.rpc.request(
+              'session/set_config_option',
+              {
+                sessionId,
+                configId: plan.modelConfigStep.configId,
+                value: plan.modelConfigStep.value,
+              },
+              10_000,
+            );
+            resolvedModel = plan.modelConfigStep.value;
+            if (Array.isArray(setModelRes.configOptions)) {
+              latestConfigOptions = setModelRes.configOptions;
+            }
+          } catch (err) {
+            this.options.log?.warn(
+              `[agy-acp] 设置模型 ${plan.modelConfigStep.value} 失败，将继续使用会话默认模型：${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        }
+        if (plan.effortValue) {
+          const latestThoughtCfg = findAcpThoughtConfigOption(latestConfigOptions);
+          const thoughtConfigId = latestThoughtCfg?.id ?? plan.thoughtConfigId;
+          if (thoughtConfigId) {
+            try {
+              await this.rpc.request(
+                'session/set_config_option',
+                {
+                  sessionId,
+                  configId: thoughtConfigId,
+                  value: plan.effortValue,
+                },
+                10_000,
+              );
+            } catch (err) {
+              this.options.log?.warn(
+                `[agy-acp] 设置思考强度 ${plan.effortValue} 失败，将继续使用默认思考强度：${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+          }
+        }
+        if (plan.legacySetModelId) {
+          try {
+            await this.rpc.request(
+              'session/set_model',
+              {
+                sessionId,
+                modelId: plan.legacySetModelId,
+              },
+              10_000,
+            );
+            resolvedModel = plan.legacySetModelId;
+          } catch (err) {
+            this.options.log?.warn(
+              `[agy-acp] 调用 session/set_model (${plan.legacySetModelId}) 失败，将继续使用默认模型：${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        }
+      }
+
+      const finalModelConfig = findAcpConfigOption(latestConfigOptions, 'model');
+      const finalModelsCurrent =
+        typeof asRecord(sessionRes.models).currentModelId === 'string' &&
+        (asRecord(sessionRes.models).currentModelId as string).trim()
+          ? (asRecord(sessionRes.models).currentModelId as string).trim()
+          : undefined;
+      const effectiveModel = resolvedModel || finalModelConfig?.currentValue || finalModelsCurrent;
+      if (effectiveModel) {
+        this.sink.emit({ type: 'model-resolved', model: effectiveModel, provider: 'agy-acp' });
       }
     } catch (error) {
       await this.dispose();
@@ -842,4 +1159,390 @@ function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {};
+}
+
+interface ParsedAcpConfigOptionValue {
+  value: string;
+  name?: string;
+  description?: string;
+}
+
+interface ParsedAcpConfigOption {
+  id: string;
+  category?: string;
+  currentValue?: string;
+  options: ParsedAcpConfigOptionValue[];
+}
+
+function flattenAcpConfigOptionValues(optionsRaw: unknown): ParsedAcpConfigOptionValue[] {
+  if (!Array.isArray(optionsRaw)) return [];
+  const out: ParsedAcpConfigOptionValue[] = [];
+  const seen = new Set<string>();
+  const pushItem = (rec: Record<string, unknown>) => {
+    const val = typeof rec.value === 'string' && rec.value.trim()
+      ? rec.value.trim()
+      : typeof rec.id === 'string' && rec.id.trim()
+        ? rec.id.trim()
+        : '';
+    if (!val || seen.has(val)) return;
+    seen.add(val);
+    out.push({
+      value: val,
+      ...(typeof rec.name === 'string' && rec.name.trim() ? { name: rec.name.trim() } : {}),
+      ...(typeof rec.description === 'string' && rec.description.trim()
+        ? { description: rec.description.trim() }
+        : {}),
+    });
+  };
+  for (const item of optionsRaw) {
+    const rec = asRecord(item);
+    if (Array.isArray(rec.options)) {
+      for (const nested of rec.options) {
+        pushItem(asRecord(nested));
+      }
+    } else {
+      pushItem(rec);
+    }
+  }
+  return out;
+}
+
+function findAcpConfigOption(
+  configOptionsRaw: unknown,
+  targetIdOrCategory: string,
+): ParsedAcpConfigOption | undefined {
+  if (!Array.isArray(configOptionsRaw)) return undefined;
+  for (const item of configOptionsRaw) {
+    const rec = asRecord(item);
+    const id = typeof rec.id === 'string' ? rec.id.trim() : '';
+    const category = typeof rec.category === 'string' ? rec.category.trim() : '';
+    if (category === targetIdOrCategory || id === targetIdOrCategory) {
+      return {
+        id: id || targetIdOrCategory,
+        ...(category ? { category } : {}),
+        ...(typeof rec.currentValue === 'string' && rec.currentValue.trim()
+          ? { currentValue: rec.currentValue.trim() }
+          : {}),
+        options: flattenAcpConfigOptionValues(rec.options),
+      };
+    }
+  }
+  return undefined;
+}
+
+function findAcpThoughtConfigOption(configOptionsRaw: unknown): ParsedAcpConfigOption | undefined {
+  return (
+    findAcpConfigOption(configOptionsRaw, 'thought_level')
+    ?? findAcpConfigOption(configOptionsRaw, 'reasoning_effort')
+  );
+}
+
+const KNOWN_EFFORT_SUFFIX_RE = /^(.+)-(none|minimal|low|medium|high|xhigh|max|ultra)$/i;
+const PAREN_SUFFIX_RE = /\s*\(([^)]+)\)\s*$/;
+
+export function parseAgyAcpModelCatalog(sessionRes: Record<string, unknown>): {
+  models: HarnessModelInfo[];
+  defaultModelId?: string;
+  defaultReasoningEffort?: string;
+} {
+  const modelConfig = findAcpConfigOption(sessionRes.configOptions, 'model');
+  const thoughtConfig = findAcpThoughtConfigOption(sessionRes.configOptions);
+  const modelsObj = asRecord(sessionRes.models);
+  const availableModelsRaw = Array.isArray(modelsObj.availableModels) ? modelsObj.availableModels : [];
+  const currentModelId =
+    typeof modelsObj.currentModelId === 'string' && modelsObj.currentModelId.trim()
+      ? modelsObj.currentModelId.trim()
+      : undefined;
+
+  const thoughtMap = new Map<string, ParsedAcpConfigOptionValue>();
+  for (const opt of thoughtConfig?.options ?? []) {
+    thoughtMap.set(opt.value, opt);
+  }
+
+  const availableEntries = availableModelsRaw
+    .map((raw) => {
+      const rec = asRecord(raw);
+      const modelId = pickNonEmptyString([rec.modelId, rec.id]);
+      if (!modelId) return null;
+      const name = pickNonEmptyString([rec.name, rec.displayName]) || modelId;
+      const description = pickNonEmptyString([rec.description]) || undefined;
+      return { modelId, name, description };
+    })
+    .filter((entry): entry is { modelId: string; name: string; description: string | undefined } => entry !== null);
+
+  // Case 1: ACP session/new 返回了 configOptions(category='model')（真实 agy acp 1.5+）
+  if (modelConfig && modelConfig.options.length > 0) {
+    const baseIds = modelConfig.options.map((o) => o.value);
+    const matchesBasePrefix = (fullId: string, candidateBase: string): boolean => {
+      if (!fullId.startsWith(`${candidateBase}-`)) return false;
+      return !baseIds.some(
+        (other) => other.length > candidateBase.length && fullId.startsWith(`${other}-`),
+      );
+    };
+
+    const models: HarnessModelInfo[] = [];
+    let defaultModelId: string | undefined;
+    let defaultReasoningEffort: string | undefined;
+
+    for (const base of modelConfig.options) {
+      const matchedVariants = availableEntries.filter((e) => matchesBasePrefix(e.modelId, base.value));
+      const seenEfforts = new Set<string>();
+      const effortOptions: ReasoningEffortOption[] = [];
+
+      for (const variant of matchedVariants) {
+        const suffix = variant.modelId.slice(base.value.length + 1).trim();
+        if (!suffix || seenEfforts.has(suffix)) continue;
+        seenEfforts.add(suffix);
+        const thoughtMeta = thoughtMap.get(suffix);
+        const parenMatch = variant.name.match(PAREN_SUFFIX_RE);
+        const label = thoughtMeta?.name ?? parenMatch?.[1]?.trim();
+        effortOptions.push({
+          id: suffix,
+          ...(label && label !== suffix ? { name: label } : {}),
+          ...(thoughtMeta?.description ? { description: thoughtMeta.description } : {}),
+        });
+      }
+
+      if (effortOptions.length === 0 && thoughtConfig && thoughtConfig.options.length > 0) {
+        for (const tOpt of thoughtConfig.options) {
+          if (seenEfforts.has(tOpt.value)) continue;
+          seenEfforts.add(tOpt.value);
+          effortOptions.push({
+            id: tOpt.value,
+            ...(tOpt.name && tOpt.name !== tOpt.value ? { name: tOpt.name } : {}),
+            ...(tOpt.description ? { description: tOpt.description } : {}),
+          });
+        }
+      }
+
+      const isDefault =
+        base.value === modelConfig.currentValue
+        || currentModelId === base.value
+        || (currentModelId ? matchesBasePrefix(currentModelId, base.value) : false);
+
+      let modelDefaultEffort: string | undefined;
+      if (isDefault) {
+        defaultModelId = base.value;
+        if (thoughtConfig?.currentValue && (seenEfforts.size === 0 || seenEfforts.has(thoughtConfig.currentValue))) {
+          modelDefaultEffort = thoughtConfig.currentValue;
+        } else if (currentModelId && matchesBasePrefix(currentModelId, base.value)) {
+          modelDefaultEffort = currentModelId.slice(base.value.length + 1);
+        } else if (thoughtConfig?.currentValue) {
+          modelDefaultEffort = thoughtConfig.currentValue;
+        }
+        defaultReasoningEffort = modelDefaultEffort;
+      }
+
+      models.push({
+        id: base.value,
+        name: base.name || base.value,
+        ...(base.description ? { description: base.description } : {}),
+        ...(isDefault ? { isDefault: true } : {}),
+        ...(effortOptions.length > 0
+          ? {
+              reasoningEfforts: effortOptions.map((o) => o.id),
+              reasoningEffortOptions: effortOptions,
+            }
+          : {}),
+        ...(modelDefaultEffort ? { defaultReasoningEffort: modelDefaultEffort } : {}),
+      });
+    }
+
+    return {
+      models,
+      ...(defaultModelId ? { defaultModelId } : {}),
+      ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
+    };
+  }
+
+  // Case 2: 无 model configOption，仅返回 legacy models.availableModels
+  if (availableEntries.length > 0) {
+    const parsedVariants = availableEntries.map((entry) => {
+      const m = entry.modelId.match(KNOWN_EFFORT_SUFFIX_RE);
+      return m
+        ? { entry, baseId: m[1], effortId: m[2].toLowerCase() }
+        : { entry, baseId: entry.modelId, effortId: undefined };
+    });
+
+    const countByBase = new Map<string, number>();
+    for (const item of parsedVariants) {
+      countByBase.set(item.baseId, (countByBase.get(item.baseId) ?? 0) + 1);
+    }
+    const shouldGroupByBase = parsedVariants.some(
+      (item) => item.effortId && (countByBase.get(item.baseId) ?? 0) > 1,
+    );
+
+    if (shouldGroupByBase) {
+      const groupedMap = new Map<
+        string,
+        {
+          id: string;
+          name: string;
+          description?: string;
+          isDefault: boolean;
+          defaultReasoningEffort?: string;
+          efforts: ReasoningEffortOption[];
+          seenEfforts: Set<string>;
+        }
+      >();
+
+      for (const item of parsedVariants) {
+        let bucket = groupedMap.get(item.baseId);
+        const cleanBaseName = item.effortId
+          ? item.entry.name.replace(PAREN_SUFFIX_RE, '').trim() || item.baseId
+          : item.entry.name;
+        if (!bucket) {
+          bucket = {
+            id: item.baseId,
+            name: cleanBaseName,
+            description: item.entry.description,
+            isDefault: false,
+            efforts: [],
+            seenEfforts: new Set(),
+          };
+          groupedMap.set(item.baseId, bucket);
+        }
+        if (item.effortId && !bucket.seenEfforts.has(item.effortId)) {
+          bucket.seenEfforts.add(item.effortId);
+          const parenMatch = item.entry.name.match(PAREN_SUFFIX_RE);
+          const label = parenMatch?.[1]?.trim();
+          bucket.efforts.push({
+            id: item.effortId,
+            ...(label && label !== item.effortId ? { name: label } : {}),
+          });
+        }
+        if (currentModelId && currentModelId === item.entry.modelId) {
+          bucket.isDefault = true;
+          if (item.effortId) {
+            bucket.defaultReasoningEffort = item.effortId;
+          }
+        }
+      }
+
+      const models: HarnessModelInfo[] = [...groupedMap.values()].map((b) => ({
+        id: b.id,
+        name: b.name,
+        ...(b.description ? { description: b.description } : {}),
+        ...(b.isDefault ? { isDefault: true } : {}),
+        ...(b.efforts.length > 0
+          ? {
+              reasoningEfforts: b.efforts.map((o) => o.id),
+              reasoningEffortOptions: b.efforts,
+            }
+          : {}),
+        ...(b.defaultReasoningEffort ? { defaultReasoningEffort: b.defaultReasoningEffort } : {}),
+      }));
+      const def = models.find((m) => m.isDefault);
+      return {
+        models,
+        ...(def ? { defaultModelId: def.id } : {}),
+        ...(def?.defaultReasoningEffort ? { defaultReasoningEffort: def.defaultReasoningEffort } : {}),
+      };
+    }
+
+    const models: HarnessModelInfo[] = availableEntries.map((entry) => ({
+      id: entry.modelId,
+      name: entry.name,
+      ...(entry.description ? { description: entry.description } : {}),
+      ...(currentModelId === entry.modelId ? { isDefault: true } : {}),
+    }));
+    const def = models.find((m) => m.isDefault);
+    return {
+      models,
+      ...(def ? { defaultModelId: def.id } : {}),
+    };
+  }
+
+  // Case 3: 仅返回标量 sessionRes.model
+  if (typeof sessionRes.model === 'string' && sessionRes.model.trim()) {
+    const id = sessionRes.model.trim();
+    return {
+      models: [{ id, name: id, isDefault: true }],
+      defaultModelId: id,
+    };
+  }
+
+  return { models: [] };
+}
+
+export interface AgyModelSelectionPlan {
+  modelConfigStep?: { configId: string; value: string };
+  thoughtConfigId?: string;
+  effortValue?: string;
+  legacySetModelId?: string;
+}
+
+export function planAgyModelSelection(
+  sessionRes: Record<string, unknown>,
+  desiredModel?: string,
+  desiredEffort?: string,
+): AgyModelSelectionPlan {
+  const cleanModel = desiredModel?.trim() || undefined;
+  const cleanEffort = desiredEffort?.trim() || undefined;
+  const modelConfig = findAcpConfigOption(sessionRes.configOptions, 'model');
+  const thoughtConfig = findAcpThoughtConfigOption(sessionRes.configOptions);
+
+  if (modelConfig && modelConfig.options.length > 0) {
+    let resolvedBaseModel = cleanModel;
+    let inferredEffort: string | undefined;
+
+    if (cleanModel && !modelConfig.options.some((o) => o.value === cleanModel)) {
+      const m = cleanModel.match(KNOWN_EFFORT_SUFFIX_RE);
+      if (m && modelConfig.options.some((o) => o.value === m[1])) {
+        resolvedBaseModel = m[1];
+        inferredEffort = m[2].toLowerCase();
+      }
+    }
+
+    const effectiveEffort = cleanEffort ?? inferredEffort;
+    const modelStep =
+      resolvedBaseModel && resolvedBaseModel !== modelConfig.currentValue
+        ? { configId: modelConfig.id, value: resolvedBaseModel }
+        : undefined;
+
+    return {
+      ...(modelStep ? { modelConfigStep: modelStep } : {}),
+      ...(thoughtConfig ? { thoughtConfigId: thoughtConfig.id } : {}),
+      ...(effectiveEffort && effectiveEffort !== thoughtConfig?.currentValue
+        ? { effortValue: effectiveEffort }
+        : {}),
+    };
+  }
+
+  const modelsObj = asRecord(sessionRes.models);
+  const availableModelsRaw = Array.isArray(modelsObj.availableModels) ? modelsObj.availableModels : [];
+  const availableIds = new Set(
+    availableModelsRaw
+      .map((item) => pickNonEmptyString([asRecord(item).modelId, asRecord(item).id]))
+      .filter(Boolean),
+  );
+  const currentModelId =
+    typeof modelsObj.currentModelId === 'string' && modelsObj.currentModelId.trim()
+      ? modelsObj.currentModelId.trim()
+      : undefined;
+
+  let targetLegacyModel: string | undefined;
+  if (cleanModel && cleanEffort) {
+    const combined = `${cleanModel}-${cleanEffort}`;
+    if (availableIds.has(combined)) {
+      targetLegacyModel = combined;
+    } else {
+      targetLegacyModel = cleanModel;
+    }
+  } else if (cleanModel) {
+    targetLegacyModel = cleanModel;
+  } else if (cleanEffort && currentModelId) {
+    const baseMatch = currentModelId.match(KNOWN_EFFORT_SUFFIX_RE);
+    const currentBase = baseMatch ? baseMatch[1] : currentModelId;
+    const combined = `${currentBase}-${cleanEffort}`;
+    if (availableIds.has(combined)) {
+      targetLegacyModel = combined;
+    }
+  }
+
+  if (targetLegacyModel && targetLegacyModel !== currentModelId && targetLegacyModel !== sessionRes.model) {
+    return { legacySetModelId: targetLegacyModel };
+  }
+
+  return {};
 }

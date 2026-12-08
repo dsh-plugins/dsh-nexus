@@ -3,11 +3,17 @@ import type {
   HarnessAvailability,
   HarnessCapabilities,
   HarnessLaunchSpec,
+  HarnessModelCatalog,
   HarnessModelInfo,
   HarnessSession,
   NormalizedEventSink,
   NormalizedPrompt,
 } from '../protocol/types.js';
+
+const FALLBACK_DSH_MODELS: readonly HarnessModelInfo[] = [
+  { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+  { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' },
+];
 
 /**
  * DSH 原生（DeepSeek）适配器元数据声明：
@@ -27,7 +33,9 @@ export class DshNativeAdapter implements HarnessAdapter {
     subagentBlockerMode: 'preset-omit',
   };
 
-  constructor(private readonly listNativeModels?: () => Promise<HarnessModelInfo[]>) {}
+  constructor(
+    private readonly listNativeModels?: () => Promise<HarnessModelInfo[] | HarnessModelCatalog>,
+  ) {}
 
   async probeAvailability(): Promise<HarnessAvailability> {
     return {
@@ -37,14 +45,32 @@ export class DshNativeAdapter implements HarnessAdapter {
     };
   }
 
-  async listModels(): Promise<HarnessModelInfo[]> {
+  async getModelCatalog(): Promise<HarnessModelCatalog> {
     if (this.listNativeModels) {
-      return this.listNativeModels();
+      const result = await this.listNativeModels();
+      if (!Array.isArray(result)) {
+        return result;
+      }
+      if (result.length > 0) {
+        const def = result.find((m) => m.isDefault);
+        return {
+          harness: this.id,
+          models: result,
+          ...(def ? { defaultModelId: def.id } : {}),
+          ...(def?.defaultReasoningEffort ? { defaultReasoningEffort: def.defaultReasoningEffort } : {}),
+          source: 'live',
+        };
+      }
     }
-    return [
-      { id: 'deepseek-chat', name: 'DeepSeek Chat' },
-      { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' },
-    ];
+    return {
+      harness: this.id,
+      models: [...FALLBACK_DSH_MODELS],
+      source: 'fallback',
+    };
+  }
+
+  async listModels(): Promise<HarnessModelInfo[]> {
+    return (await this.getModelCatalog()).models;
   }
 
   async openSession(spec: HarnessLaunchSpec, _sink: NormalizedEventSink): Promise<HarnessSession> {

@@ -5,7 +5,7 @@ import { resolveApprovalApi, useNexusList } from './api.js';
 /**
  * 挂载在 `conversation.input.dock` 的全局待审批浮动横幅：
  * 当用户在焦点对话查看某节点时，若同一 Nexus 内的其它节点触发了命令/文件审批，
- * 立即在底部输入栏上方提示并支持一键「允许一次」「拒绝」或「跳转原对话」。
+ * 立即在底部输入栏上方提示并支持一键「允许一次」「拒绝」或「查看对话」。
  */
 export function GlobalApprovalBanner({
   currentSessionId,
@@ -34,11 +34,17 @@ export function GlobalApprovalBanner({
     <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
       {otherApprovals.slice(0, 3).map((item) => (
         <div key={item.id} className="dshn-banner" role="alert">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1 }}>
+          <div className="dshn-banner-info">
             <Icon name="Warning" size={14} />
-            <span style={{ fontWeight: 600 }}>{item.alias}</span>
-            <span className="dshn-badge">{item.toolName}</span>
-            {item.reason && <span className="dshn-sub">{item.reason}</span>}
+            <span className="dshn-peer-alias">{item.alias}</span>
+            <span className="dshn-meta-sep">·</span>
+            <span className="dshn-peer-harness">{item.toolName}</span>
+            {item.reason && (
+              <>
+                <span className="dshn-meta-sep">·</span>
+                <span className="dshn-sub">{item.reason}</span>
+              </>
+            )}
           </div>
           <div className="dshn-actions">
             <button
@@ -51,7 +57,7 @@ export function GlobalApprovalBanner({
             </button>
             <button
               type="button"
-              className="dshn-btn danger"
+              className="dshn-btn danger-ghost"
               disabled={busyId === item.id}
               onClick={() => void decide(item.id, 'rejected')}
             >
@@ -59,10 +65,10 @@ export function GlobalApprovalBanner({
             </button>
             <button
               type="button"
-              className="dshn-btn"
+              className="dshn-btn ghost"
               onClick={() => onOpenSession(item.peerId)}
             >
-              跳转对话
+              查看对话
             </button>
           </div>
         </div>

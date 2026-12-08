@@ -14,6 +14,7 @@ import {
   type HarnessAvailability,
   type HarnessId,
   type HarnessLaunchSpec,
+  type HarnessModelCatalog,
   type HarnessSession,
   type NexusConfig,
   type NexusPeerProjection,
@@ -533,6 +534,7 @@ export class NexusCoordinator {
       alias: string;
       harness?: HarnessId;
       model?: string;
+      reasoningEffort?: string;
       role?: string;
       prompt: string;
       lifecycle?: PeerLifecycle;
@@ -588,14 +590,15 @@ export class NexusCoordinator {
       diagnostic = `源节点 ${sourcePeer.alias} 尚无原生句柄，已使用 cross-harness-seed 快照播种。`;
     }
 
+    const sameHarness = targetHarness === sourcePeer.harness;
     const now = Date.now();
     const peerId = `peer-${randomUUID().slice(0, 12)}`;
     const peer: PeerRecord = {
       peerId,
       alias,
       harness: targetHarness,
-      model: input.model ?? sourcePeer.model,
-      reasoningEffort: sourcePeer.reasoningEffort,
+      model: input.model ?? (sameHarness ? sourcePeer.model : undefined),
+      reasoningEffort: input.reasoningEffort ?? (sameHarness ? sourcePeer.reasoningEffort : undefined),
       role: input.role?.trim() || (lifecycle === 'one-shot' ? `one-shot fork of ${sourcePeer.alias}` : sourcePeer.role),
       lifecycle,
       status: 'initializing',
@@ -1114,6 +1117,30 @@ export class NexusCoordinator {
       results.push(await adapter.probeAvailability());
     }
     return results;
+  }
+
+  async listHarnessModels(
+    harness: HarnessId,
+    options?: { forceRefresh?: boolean },
+  ): Promise<HarnessModelCatalog> {
+    const adapter = this.deps.adapters.get(harness);
+    if (!adapter) {
+      throw new Error(`未注册 Harness 适配器：${harness}`);
+    }
+    if (adapter.getModelCatalog) {
+      return adapter.getModelCatalog(options);
+    }
+    const models = await adapter.listModels(options);
+    const defaultModel = models.find((m) => m.isDefault);
+    return {
+      harness,
+      models,
+      ...(defaultModel ? { defaultModelId: defaultModel.id } : {}),
+      ...(defaultModel?.defaultReasoningEffort
+        ? { defaultReasoningEffort: defaultModel.defaultReasoningEffort }
+        : {}),
+      source: 'live',
+    };
   }
 
   /** 为某节点创建统一事件与策略接收器（接入写锁越界审计、审批追踪、one-shot 自动回传）。 */

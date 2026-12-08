@@ -8,6 +8,7 @@ import type {
   HarnessAvailability,
   HarnessCapabilities,
   HarnessLaunchSpec,
+  HarnessModelCatalog,
   HarnessModelInfo,
   HarnessSession,
   NormalizedEventSink,
@@ -15,6 +16,24 @@ import type {
 } from '../protocol/types.js';
 import { execCliFile, spawnCli } from './cli-spawn.js';
 import { TailRingBuffer } from './line-rpc.js';
+
+const CLAUDE_MODEL_CATALOG_TTL_MS = 60_000;
+
+const FALLBACK_CLAUDE_MODELS: readonly HarnessModelInfo[] = [
+  { id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6' },
+  {
+    id: 'claude-opus-4-6',
+    name: 'Claude Opus 4.6',
+    reasoningEfforts: ['low', 'medium', 'high', 'max'],
+    reasoningEffortOptions: [
+      { id: 'low' },
+      { id: 'medium' },
+      { id: 'high' },
+      { id: 'max' },
+    ],
+  },
+  { id: 'claude-haiku-4-5', name: 'Claude Haiku 4.5' },
+];
 
 export const CLAUDE_DISALLOWED_SUBAGENT_TOOLS = [
   'Agent',
@@ -69,6 +88,9 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     subagentBlockerMode: 'sdk-disallow',
   };
 
+  private catalogCache?: { key: string; fetchedAt: number; value: HarnessModelCatalog };
+  private catalogInFlight?: { key: string; promise: Promise<HarnessModelCatalog> };
+
   constructor(private readonly options: ClaudeAdapterOptions) {}
 
   resolveExecutable(): { command: string; isOverride: boolean } {
@@ -108,12 +130,192 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     }
   }
 
-  async listModels(): Promise<HarnessModelInfo[]> {
-    return [
-      { id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6' },
-      { id: 'claude-opus-4-6', name: 'Claude Opus 4.6' },
-      { id: 'claude-haiku-4-5', name: 'Claude Haiku 4.5' },
-    ];
+  async getModelCatalog(options?: { forceRefresh?: boolean }): Promise<HarnessModelCatalog> {
+    const execInfo = this.resolveExecutable();
+    const cacheKey = execInfo.command;
+    const now = Date.now();
+    if (
+      !options?.forceRefresh
+      && this.catalogCache
+      && this.catalogCache.key === cacheKey
+      && now - this.catalogCache.fetchedAt < CLAUDE_MODEL_CATALOG_TTL_MS
+    ) {
+      return this.catalogCache.value;
+    }
+
+    if (!options?.forceRefresh && this.catalogInFlight?.key === cacheKey) {
+      return this.catalogInFlight.promise;
+    }
+
+    const runDiscovery = (async (): Promise<HarnessModelCatalog> => {
+      try {
+        const initPayload = await this.probeLiveInitialize(execInfo);
+        const parsed = parseClaudeInitializeModels(initPayload);
+        if (parsed.models.length > 0) {
+          const catalog: HarnessModelCatalog = {
+            harness: this.id,
+            models: parsed.models,
+            ...(parsed.defaultModelId ? { defaultModelId: parsed.defaultModelId } : {}),
+            source: 'live',
+          };
+          this.catalogCache = { key: cacheKey, fetchedAt: Date.now(), value: catalog };
+          return catalog;
+        }
+        return {
+          harness: this.id,
+          models: [...FALLBACK_CLAUDE_MODELS],
+          source: 'fallback',
+          warning: 'Claude Code CLI initialize 未返回可用模型列表，已回退默认模型列表。',
+        };
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        this.options.log?.warn(`[claude] 实时获取模型列表失败，已回退默认列表：${msg}`);
+        return {
+          harness: this.id,
+          models: [...FALLBACK_CLAUDE_MODELS],
+          source: 'fallback',
+          warning: `实时获取 Claude 模型失败：${msg}`,
+        };
+      }
+    })();
+
+    this.catalogInFlight = { key: cacheKey, promise: runDiscovery };
+    try {
+      return await runDiscovery;
+    } finally {
+      if (this.catalogInFlight?.promise === runDiscovery) {
+        this.catalogInFlight = undefined;
+      }
+    }
+  }
+
+  private async probeLiveInitialize(execInfo: { command: string }): Promise<Record<string, unknown>> {
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    if (!env.CLAUDE_CODE_ENTRYPOINT) {
+      env.CLAUDE_CODE_ENTRYPOINT = 'sdk-ts';
+    }
+    delete env.NODE_OPTIONS;
+
+    const { child } = spawnCli(
+      execInfo.command,
+      ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose'],
+      { cwd: process.cwd(), env },
+    );
+
+    if (!child.stdin || !child.stdout) {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // ignore kill errors
+      }
+      throw new Error('Claude Code CLI 未提供 stdio 管道。');
+    }
+
+    const stderrTail = new TailRingBuffer(20);
+    child.stderr?.on('data', (chunk) => stderrTail.pushChunk(chunk));
+    child.stdin.on('error', () => {});
+
+    const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+
+    try {
+      const requestId = `probe-init-${randomUUID().slice(0, 8)}`;
+      const responsePromise = new Promise<Record<string, unknown>>((resolvePromise, rejectPromise) => {
+        let settled = false;
+        const cleanup = () => {
+          clearTimeout(timer);
+          rl.removeListener('line', onLine);
+          child.removeListener('error', onError);
+          child.removeListener('exit', onExit);
+        };
+        const finishResolve = (val: Record<string, unknown>) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolvePromise(val);
+        };
+        const finishReject = (err: Error) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          rejectPromise(err);
+        };
+
+        const timer = setTimeout(() => {
+          finishReject(new Error('Claude Code CLI initialize 模型查询超时 (10s)。'));
+        }, 10_000);
+        timer.unref?.();
+
+        const onError = (err: Error) => finishReject(err);
+        const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+          const tail = stderrTail.summary();
+          finishReject(
+            new Error(
+              `Claude Code CLI 在返回 initialize 模型列表前退出 (code=${code ?? 'null'}, signal=${signal ?? 'null'})${tail ? `\n${tail}` : ''}`,
+            ),
+          );
+        };
+        const onLine = (line: string) => {
+          const trimmed = line.trim();
+          if (!trimmed) return;
+          let msg: Record<string, unknown>;
+          try {
+            msg = JSON.parse(trimmed) as Record<string, unknown>;
+          } catch {
+            return;
+          }
+          if (msg.type === 'control_response') {
+            const resp = asRecord(msg.response);
+            if (resp.request_id !== requestId) return;
+            if (resp.subtype === 'error') {
+              finishReject(new Error(typeof resp.error === 'string' ? resp.error : 'Claude initialize 失败'));
+              return;
+            }
+            finishResolve(asRecord(resp.response));
+          }
+        };
+
+        rl.on('line', onLine);
+        child.once('error', onError);
+        child.once('exit', onExit);
+      });
+
+      child.stdin.write(
+        `${JSON.stringify({
+          type: 'control_request',
+          request_id: requestId,
+          request: { subtype: 'initialize' },
+        })}\n`,
+        'utf8',
+      );
+
+      return await responsePromise;
+    } finally {
+      rl.close();
+      try {
+        child.stdin?.end();
+      } catch {
+        // ignore stdin close errors
+      }
+      if (child.exitCode === null && !child.killed) {
+        const killTimer = setTimeout(() => {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // ignore kill errors
+          }
+        }, 300);
+        killTimer.unref?.();
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // ignore kill errors
+        }
+      }
+    }
+  }
+
+  async listModels(options?: { forceRefresh?: boolean }): Promise<HarnessModelInfo[]> {
+    return (await this.getModelCatalog(options)).models;
   }
 
   async openSession(spec: HarnessLaunchSpec, sink: NormalizedEventSink): Promise<HarnessSession> {
@@ -201,6 +403,9 @@ class ClaudeHarnessSession implements HarnessSession {
     }
     if (this.spec.model) {
       args.push('--model', this.spec.model);
+    }
+    if (this.spec.reasoningEffort) {
+      args.push('--effort', this.spec.reasoningEffort);
     }
     if (resumeOpts.resume) {
       args.push('--resume', resumeOpts.resume);
@@ -681,4 +886,107 @@ function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {};
+}
+
+function pickStr(...values: unknown[]): string | undefined {
+  for (const val of values) {
+    if (typeof val === 'string' && val.trim()) {
+      return val.trim();
+    }
+  }
+  return undefined;
+}
+
+export function parseClaudeInitializeModels(payload: Record<string, unknown>): {
+  models: HarnessModelInfo[];
+  defaultModelId?: string;
+} {
+  // Never inspect or expose payload.account; read only models[] metadata.
+  const rawModels = Array.isArray(payload.models) ? payload.models : [];
+  let defaultEntry: Record<string, unknown> | undefined;
+  let defaultResolvedModel: string | undefined;
+
+  for (const item of rawModels) {
+    const rec = asRecord(item);
+    if (pickStr(rec.value) === 'default') {
+      defaultEntry = rec;
+      defaultResolvedModel = pickStr(rec.resolvedModel);
+      break;
+    }
+  }
+
+  const models: HarnessModelInfo[] = [];
+  const seen = new Set<string>();
+  let defaultModelId: string | undefined;
+
+  for (const item of rawModels) {
+    const rec = asRecord(item);
+    const value = pickStr(rec.value, rec.id);
+    if (!value || value === 'default' || seen.has(value)) continue;
+    seen.add(value);
+
+    const resolvedModel = pickStr(rec.resolvedModel);
+    const displayName = pickStr(rec.displayName, rec.name);
+    const name = displayName || resolvedModel || value;
+    const rawDescription = pickStr(rec.description);
+    const description =
+      rawDescription || (resolvedModel && resolvedModel !== value ? resolvedModel : undefined);
+
+    const efforts = Array.isArray(rec.supportedEffortLevels)
+      ? [...new Set(
+          rec.supportedEffortLevels
+            .filter((lvl): lvl is string => typeof lvl === 'string' && lvl.trim().length > 0)
+            .map((lvl) => lvl.trim()),
+        )]
+      : [];
+
+    const matchesDefault =
+      !defaultModelId
+      && Boolean(defaultResolvedModel)
+      && (resolvedModel === defaultResolvedModel || value === defaultResolvedModel);
+    if (matchesDefault) {
+      defaultModelId = value;
+    }
+
+    models.push({
+      id: value,
+      name,
+      ...(description ? { description } : {}),
+      ...(matchesDefault ? { isDefault: true } : {}),
+      ...(efforts.length > 0
+        ? {
+            reasoningEfforts: efforts,
+            reasoningEffortOptions: efforts.map((id) => ({ id })),
+          }
+        : {}),
+    });
+  }
+
+  if (models.length === 0 && defaultEntry && defaultResolvedModel) {
+    const efforts = Array.isArray(defaultEntry.supportedEffortLevels)
+      ? [...new Set(
+          defaultEntry.supportedEffortLevels
+            .filter((lvl): lvl is string => typeof lvl === 'string' && lvl.trim().length > 0)
+            .map((lvl) => lvl.trim()),
+        )]
+      : [];
+    const name = pickStr(defaultEntry.displayName) || defaultResolvedModel;
+    models.push({
+      id: defaultResolvedModel,
+      name,
+      isDefault: true,
+      ...(efforts.length > 0
+        ? {
+            reasoningEfforts: efforts,
+            reasoningEffortOptions: efforts.map((id) => ({ id })),
+          }
+        : {}),
+    });
+    defaultModelId = defaultResolvedModel;
+  }
+
+  return {
+    models,
+    ...(defaultModelId ? { defaultModelId } : {}),
+  };
 }

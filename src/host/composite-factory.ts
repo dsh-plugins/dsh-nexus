@@ -596,7 +596,10 @@ export function installCompositeAgentFactory(params: {
 
   const buildAgentOptions = (peer: PeerRecord): Record<string, unknown> => {
     if (peer.harness !== 'dsh-native') {
-      return { ...(peer.model ? { model: peer.model } : {}) };
+      return {
+        ...(peer.model ? { model: peer.model } : {}),
+        ...(peer.reasoningEffort ? { reasoningEffort: peer.reasoningEffort } : {}),
+      };
     }
     const defaults = loader.services.get('agentDefaultModel') as
       | { currentSelection?(): { provider?: string; model?: string; reasoningEffort?: string } }

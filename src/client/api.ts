@@ -3,6 +3,7 @@ import {
   NEXUS_API_PREFIX,
   type HarnessAvailability,
   type HarnessId,
+  type HarnessModelCatalog,
   type NexusRecord,
   type PeerLifecycle,
   type PendingApprovalSummary,
@@ -48,6 +49,7 @@ function subscribeNexusUpdates(listener: UpdateListener): () => void {
 
 export async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(`${NEXUS_API_PREFIX}${path}`, {
+    credentials: 'same-origin',
     ...init,
     headers: {
       ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
@@ -55,7 +57,18 @@ export async function apiRequest<T>(path: string, init?: RequestInit): Promise<T
     },
   });
   const text = await resp.text();
-  const data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+  let data: Record<string, unknown> = {};
+  if (text) {
+    try {
+      data = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      const snippet = text.replace(/\s+/g, ' ').trim().slice(0, 140);
+      if (!resp.ok) {
+        throw new Error(`请求失败 (${resp.status})${snippet ? `: ${snippet}` : ''}`);
+      }
+      throw new Error(`响应解析失败${snippet ? `: ${snippet}` : ''}`);
+    }
+  }
   if (!resp.ok) {
     throw new Error(typeof data.error === 'string' ? data.error : `请求失败 (${resp.status})`);
   }
@@ -159,6 +172,16 @@ export function useNexusSnapshot(nexusId: string | undefined): {
   return { snapshot, error, refresh };
 }
 
+export async function fetchHarnessModelsApi(
+  harness: HarnessId,
+  forceRefresh = false,
+): Promise<HarnessModelCatalog> {
+  const qs = forceRefresh ? '?refresh=1' : '';
+  return apiRequest<HarnessModelCatalog>(
+    `/harnesses/${encodeURIComponent(harness)}/models${qs}`,
+  );
+}
+
 export async function createNexusApi(payload: {
   name: string;
   cwd: string;
@@ -167,6 +190,7 @@ export async function createNexusApi(payload: {
     harness: HarnessId;
     role: string;
     model?: string;
+    reasoningEffort?: string;
     prompt?: string;
   };
 }): Promise<{ nexus: NexusRecord }> {
@@ -175,7 +199,14 @@ export async function createNexusApi(payload: {
 
 export async function spawnPeerApi(
   nexusId: string,
-  payload: { alias: string; harness: HarnessId; role: string; model?: string; prompt?: string },
+  payload: {
+    alias: string;
+    harness: HarnessId;
+    role: string;
+    model?: string;
+    reasoningEffort?: string;
+    prompt?: string;
+  },
 ) {
   return apiRequest(`/nexuses/${encodeURIComponent(nexusId)}/peers`, {
     method: 'POST',
@@ -190,6 +221,7 @@ export async function forkPeerApi(
     alias: string;
     harness?: HarnessId;
     model?: string;
+    reasoningEffort?: string;
     role?: string;
     prompt: string;
     lifecycle: PeerLifecycle;

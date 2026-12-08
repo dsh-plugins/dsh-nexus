@@ -1,12 +1,24 @@
 import * as React from 'react';
-import { Icon, Scrollbar, injectStyle, type DshLoaderUi } from '@dsh-plugin/dsh-loader/client';
+import {
+  DshIconProvider,
+  DshMenu,
+  Icon,
+  Scrollbar,
+  injectStyle,
+  type DshLoaderUi,
+  type MenuEntry,
+} from '@dsh-plugin/dsh-loader/client';
 import { PACKAGE_NAME, type PeerRecord } from '../protocol/types.js';
 import { controlPeerApi, useNexusList, useNexusSnapshot } from './api.js';
 import { GlobalApprovalBanner } from './approval-banner.js';
 import { BlackboardView, FileLeasesView } from './blackboard.js';
 import {
+  HARNESS_ORDER,
   NEXUS_MAIN_PANEL_ID,
   NEXUS_RESOURCE_PREFIX,
+  formatHarnessShortName,
+  formatPeerStatusLabel,
+  formatReasoningEffortShortLabel,
   openNexusSurface,
   parseNexusContentId,
   type LayoutLike,
@@ -19,6 +31,8 @@ import { TopologyGraph } from './topology.js';
 
 export const name = PACKAGE_NAME;
 export const inject = ['dshLoaderUi', 'slots'];
+
+const NEW_NEXUS_MENU_ID = '__new_nexus__';
 
 const NEXUS_TOOL_NAMES = [
   'nexus_list_peers',
@@ -69,7 +83,7 @@ interface ClientUiWorkspaceService {
  * DSH Web UI 客户端扩展入口：
  * - 100% 复用 DSH 原生对话区；
  * - 注册左侧全局 Nexus 面板（sidebar.panellist + main）以及响应式右侧栏面板（sidebarRight / sidebarRightTabs）、
- *   页脚快捷入口、会话头徽标、底部全局审批横幅及 8 个工具 Presenter。
+ *   页脚快捷入口、会话头触发器、底部全局审批横幅及 8 个工具 Presenter。
  */
 export function apply(ctx: ClientContext): void {
   const getService = <T,>(key: string): T | undefined => {
@@ -110,7 +124,11 @@ export function apply(ctx: ClientContext): void {
   }
 
   function GlobalMainPanel(): React.ReactElement {
-    return <NexusWorkspacePanel onOpenSession={openSession} />;
+    return (
+      <DshIconProvider>
+        <NexusWorkspacePanel onOpenSession={openSession} />
+      </DshIconProvider>
+    );
   }
 
   function SidebarTab({
@@ -121,10 +139,12 @@ export function apply(ctx: ClientContext): void {
     const { tab } = useTabInfo();
     const initialId = parseNexusContentId(tab?.contentId);
     return (
-      <NexusWorkspacePanel
-        initialNexusId={initialId}
-        onOpenSession={openSession}
-      />
+      <DshIconProvider>
+        <NexusWorkspacePanel
+          initialNexusId={initialId}
+          onOpenSession={openSession}
+        />
+      </DshIconProvider>
     );
   }
 
@@ -139,13 +159,15 @@ export function apply(ctx: ClientContext): void {
     return (
       <button
         type="button"
-        className="dshn-header-pill"
+        className="dshn-header-trigger"
         onClick={() => openNexusPanel(owner?.id ?? 'overview')}
         title="打开 Nexus 网状协作面板"
       >
-        <Icon name="Apps" size={13} />
+        {peer ? <span className={`dshn-dot ${peer.status}`} /> : <Icon name="Apps" size={14} />}
         <span>{peer ? `Nexus · ${peer.alias}` : 'Nexus 协同'}</span>
-        {otherApprovals > 0 && <span className="dshn-badge accent">{otherApprovals} 待批</span>}
+        {otherApprovals > 0 && (
+          <span className="dshn-inline-accent dshn-num">{otherApprovals} 待批</span>
+        )}
       </button>
     );
   }
@@ -154,12 +176,12 @@ export function apply(ctx: ClientContext): void {
     return (
       <button
         type="button"
-        className="dshn-header-pill"
-        style={{ width: wide ? '100%' : undefined, justifyContent: 'center' }}
+        className="dshn-footer-btn"
+        style={{ width: wide ? '100%' : undefined, justifyContent: wide ? 'flex-start' : 'center' }}
         onClick={() => openNexusPanel('overview')}
         title="打开 Nexus 网状协同面板"
       >
-        <Icon name="Apps" size={14} />
+        <Icon name="Apps" size={15} />
         {wide && <span>Nexus 网状协同</span>}
       </button>
     );
@@ -291,6 +313,7 @@ function NexusWorkspacePanel({
   const [selectedId, setSelectedId] = React.useState<string | undefined>(initialNexusId);
   const [tab, setTab] = React.useState<'peers' | 'topology' | 'board' | 'locks'>('peers');
   const [modal, setModal] = React.useState<ModalMode | null>(null);
+  const [switcherOpen, setSwitcherOpen] = React.useState(false);
 
   React.useEffect(() => {
     if (initialNexusId) {
@@ -311,91 +334,228 @@ function NexusWorkspacePanel({
     refreshSnap();
   };
 
+  const activePeers = snapshot
+    ? snapshot.nexus.peers.filter((p) => p.status !== 'closed')
+    : [];
+
+  const switcherItems = React.useMemo<MenuEntry[]>(
+    () =>
+      nexuses.map((n) => ({
+        id: n.id,
+        label: `${n.name} (${n.peers.filter((p) => p.status !== 'closed').length})`,
+      })),
+    [nexuses],
+  );
+
+  const switcherFooter = React.useMemo<MenuEntry[]>(
+    () => [
+      {
+        id: NEW_NEXUS_MENU_ID,
+        label: '新建协作网',
+        icon: <Icon name="Add" size={13} />,
+      },
+    ],
+    [],
+  );
+
+  const currentNexusEntry = nexuses.find((n) => n.id === selectedId) ?? snapshot?.nexus;
+
   return (
     <section className="dshn-panel" aria-label="Nexus 多智能体协同网">
       <div className="dshn-toolbar">
         <div className="dshn-title-group">
-          <Icon name="Apps" size={16} />
-          <select
-            className="dshn-select"
-            style={{ maxWidth: 165 }}
-            value={selectedId ?? ''}
-            onChange={(e) => setSelectedId(e.target.value)}
-            aria-label="选择 Nexus"
-          >
-            {nexuses.map((n) => (
-              <option key={n.id} value={n.id}>
-                {n.name} ({n.peers.filter((p) => p.status !== 'closed').length})
-              </option>
-            ))}
-          </select>
+          {nexuses.length > 0 ? (
+            <>
+              <DshMenu
+                open={switcherOpen}
+                portal
+                dense
+                maxRows={8}
+                selectedId={selectedId}
+                items={switcherItems}
+                footer={switcherFooter}
+                onSelect={(id) => {
+                  setSwitcherOpen(false);
+                  if (id === NEW_NEXUS_MENU_ID) {
+                    setModal({ kind: 'new-nexus' });
+                    return;
+                  }
+                  setSelectedId(id);
+                }}
+                onClose={() => setSwitcherOpen(false)}
+                anchor={
+                  <button
+                    type="button"
+                    className="dshn-switcher-trigger"
+                    aria-label="选择 Nexus"
+                    aria-haspopup="menu"
+                    aria-expanded={switcherOpen}
+                    onClick={() => setSwitcherOpen((v) => !v)}
+                  >
+                    <Icon name="Apps" size={15} />
+                    <span className="dshn-switcher-name">
+                      {currentNexusEntry?.name ?? '选择协作网'}
+                    </span>
+                    <span className="dshn-switcher-count">
+                      {currentNexusEntry
+                        ? currentNexusEntry.peers.filter((p) => p.status !== 'closed').length
+                        : 0}
+                    </span>
+                    <span className="dshn-switcher-caret" aria-hidden>
+                      <Icon name="ChevronDown" size={13} />
+                    </span>
+                  </button>
+                }
+              />
+              <button
+                type="button"
+                className="dshn-icon-btn"
+                onClick={() => setModal({ kind: 'new-nexus' })}
+                title="新建协作网"
+                aria-label="新建协作网"
+              >
+                <Icon name="Add" size={14} />
+              </button>
+            </>
+          ) : (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+              <Icon name="Apps" size={15} />
+              <span className="dshn-masthead-title">Nexus 协同网</span>
+            </div>
+          )}
         </div>
+
         <div className="dshn-actions">
           {snapshot && (
             <>
+              {activePeers.length > 0 && (
+                <button
+                  type="button"
+                  className="dshn-btn ghost"
+                  onClick={() =>
+                    setModal({
+                      kind: 'fork-peer',
+                      nexusId: snapshot.nexus.id,
+                      peers: activePeers,
+                    })
+                  }
+                  title="分叉上下文"
+                >
+                  <Icon name="GitBranch" size={13} />
+                  <span className="dshn-btn-label-optional">分叉</span>
+                </button>
+              )}
               <button
                 type="button"
-                className="dshn-btn"
+                className="dshn-btn primary"
                 onClick={() => setModal({ kind: 'add-peer', nexusId: snapshot.nexus.id })}
-                title="加入平级节点"
+                title="添加平级 Peer 节点"
               >
-                <Icon name="Add" size={13} /> 节点
-              </button>
-              <button
-                type="button"
-                className="dshn-btn"
-                onClick={() =>
-                  setModal({
-                    kind: 'fork-peer',
-                    nexusId: snapshot.nexus.id,
-                    peers: snapshot.nexus.peers.filter((p) => p.status !== 'closed'),
-                  })
-                }
-                title="分叉上下文"
-              >
-                <Icon name="GitBranch" size={13} /> 分叉
+                <Icon name="Add" size={13} /> 添加节点
               </button>
             </>
           )}
           <button
             type="button"
-            className="dshn-btn primary"
-            onClick={() => setModal({ kind: 'new-nexus' })}
+            className="dshn-icon-btn"
+            onClick={reloadAll}
+            aria-label="刷新"
+            title="刷新"
           >
-            新建
-          </button>
-          <button type="button" className="dshn-btn" onClick={reloadAll} aria-label="刷新">
-            <Icon name="Refresh" size={13} />
+            <Icon name="Refresh" size={14} />
           </button>
         </div>
       </div>
 
       <div className="dshn-tabs">
-        <button type="button" className={`dshn-tab ${tab === 'peers' ? 'active' : ''}`} onClick={() => setTab('peers')}>
-          节点 ({snapshot?.nexus.peers.length ?? 0})
+        <button
+          type="button"
+          className={`dshn-tab ${tab === 'peers' ? 'active' : ''}`}
+          onClick={() => setTab('peers')}
+        >
+          <span>节点</span>
+          <span className="dshn-tab-count">{snapshot?.nexus.peers.length ?? 0}</span>
         </button>
-        <button type="button" className={`dshn-tab ${tab === 'topology' ? 'active' : ''}`} onClick={() => setTab('topology')}>
-          拓扑
+        <button
+          type="button"
+          className={`dshn-tab ${tab === 'topology' ? 'active' : ''}`}
+          onClick={() => setTab('topology')}
+        >
+          <span>拓扑</span>
         </button>
-        <button type="button" className={`dshn-tab ${tab === 'board' ? 'active' : ''}`} onClick={() => setTab('board')}>
-          黑板 ({snapshot?.nexus.board.tasks.length ?? 0})
+        <button
+          type="button"
+          className={`dshn-tab ${tab === 'board' ? 'active' : ''}`}
+          onClick={() => setTab('board')}
+        >
+          <span>黑板</span>
+          <span className="dshn-tab-count">{snapshot?.nexus.board.tasks.length ?? 0}</span>
         </button>
-        <button type="button" className={`dshn-tab ${tab === 'locks' ? 'active' : ''}`} onClick={() => setTab('locks')}>
-          文件锁 ({snapshot?.leases.length ?? 0})
+        <button
+          type="button"
+          className={`dshn-tab ${tab === 'locks' ? 'active' : ''}`}
+          onClick={() => setTab('locks')}
+        >
+          <span>文件锁</span>
+          <span className="dshn-tab-count">{snapshot?.leases.length ?? 0}</span>
         </button>
       </div>
 
-      {(listError || snapError) && <div className="dshn-error">{listError || snapError}</div>}
+      {(listError || snapError) && (
+        <div style={{ padding: '8px 14px 0' }}>
+          <div className="dshn-error">{listError || snapError}</div>
+        </div>
+      )}
 
       <Scrollbar className="dshn-scroll">
         {!snapshot ? (
-          <div className="dshn-body">
-            <div className="dshn-card">
-              <div className="dshn-sub">暂无活跃 Nexus。点击右上角「新建」创建平级多 Agent 协作空间。</div>
+          <div className="dshn-empty">
+            <h3>多引擎平级协作网</h3>
+            <p>
+              在同一工作区协同调度 DeepSeek、Codex、Antigravity 与 Claude 节点，共享黑板任务与文件写锁。
+            </p>
+            <div className="dshn-readiness-strip">
+              {HARNESS_ORDER.map((id) => {
+                const probe = harnesses.find((h) => h.harness === id);
+                const ready = probe ? Boolean(probe.available) : id === 'dsh-native';
+                const stateLabel = probe
+                  ? (probe.available ? '就绪' : '未安装')
+                  : (id === 'dsh-native' ? '就绪' : '检测中');
+                return (
+                  <span
+                    key={id}
+                    className={`dshn-readiness-item ${ready ? '' : 'unavailable'}`}
+                    title={probe?.diagnostics?.error || probe?.version || undefined}
+                  >
+                    <span className={`dshn-dot ${ready ? 'idle' : 'closed'}`} />
+                    <span>{formatHarnessShortName(id)}</span>
+                    <span>{stateLabel}</span>
+                  </span>
+                );
+              })}
             </div>
+            <button
+              type="button"
+              className="dshn-btn primary"
+              onClick={() => setModal({ kind: 'new-nexus' })}
+            >
+              <Icon name="Add" size={13} /> 新建协作网
+            </button>
           </div>
         ) : tab === 'peers' ? (
-          <PeerListView snapshot={snapshot} onOpenSession={onOpenSession} onChanged={reloadAll} />
+          <PeerListView
+            snapshot={snapshot}
+            onOpenSession={onOpenSession}
+            onForkPeer={(peerId) =>
+              setModal({
+                kind: 'fork-peer',
+                nexusId: snapshot.nexus.id,
+                peers: activePeers,
+                defaultFromPeerId: peerId,
+              })
+            }
+            onChanged={reloadAll}
+          />
         ) : tab === 'topology' ? (
           <div className="dshn-body">
             <TopologyGraph snapshot={snapshot} onSelectPeer={onOpenSession} />
@@ -426,13 +586,37 @@ function NexusWorkspacePanel({
 function PeerListView({
   snapshot,
   onOpenSession,
+  onForkPeer,
   onChanged,
 }: {
   snapshot: NonNullable<ReturnType<typeof useNexusSnapshot>['snapshot']>;
   onOpenSession(sessionId: string): void;
+  onForkPeer(peerId: string): void;
   onChanged(): void;
 }): React.ReactElement {
   const [actionError, setActionError] = React.useState('');
+  const [copied, setCopied] = React.useState(false);
+  const copyTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  React.useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyCwd = () => {
+    void navigator.clipboard?.writeText(snapshot.nexus.cwd).then(
+      () => {
+        setCopied(true);
+        if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = setTimeout(() => setCopied(false), 1500);
+      },
+      () => {},
+    );
+  };
+
   const peers = snapshot.nexus.peers;
   const oneShotsByParent = new Map<string, PeerRecord[]>();
   const topPeers: PeerRecord[] = [];
@@ -449,36 +633,75 @@ function PeerListView({
 
   const renderRow = (peer: PeerRecord, nested = false) => {
     const heldCount = snapshot.leases.filter((l) => l.ownerPeerId === peer.peerId).length;
+    const showStatusInline =
+      peer.status === 'waiting_approval' || peer.status === 'error' || peer.status === 'closed';
+
     return (
       <div
         key={peer.peerId}
         className={`dshn-peer-row ${nested ? 'nested' : ''}`}
         onClick={() => onOpenSession(peer.peerId)}
       >
-        <span className={`dshn-dot ${peer.status}`} />
+        <div className="dshn-peer-leading">
+          <span className={`dshn-dot ${peer.status}`} />
+        </div>
         <div className="dshn-peer-meta">
-          <div className="dshn-peer-name">
-            <span>{peer.alias}</span>
-            <span className="dshn-badge">{peer.harness}</span>
-            {peer.lifecycle === 'one-shot' && <span className="dshn-badge accent">one-shot</span>}
+          <div className="dshn-peer-line1">
+            <span className="dshn-peer-alias">{peer.alias}</span>
+            <span className="dshn-meta-sep">·</span>
+            <span className="dshn-peer-harness">{formatHarnessShortName(peer.harness)}</span>
+            {peer.lifecycle === 'one-shot' && (
+              <>
+                <span className="dshn-meta-sep">·</span>
+                <span className="dshn-inline-accent">单轮分叉</span>
+              </>
+            )}
             {heldCount > 0 && (
-              <span className="dshn-badge">
-                <Icon name="Lock" size={10} /> {heldCount}
-              </span>
+              <>
+                <span className="dshn-meta-sep">·</span>
+                <span className="dshn-inline-lock" title={`持有 ${heldCount} 个文件写锁`}>
+                  <Icon name="Lock" size={12} /> {heldCount}
+                </span>
+              </>
+            )}
+            {showStatusInline && (
+              <>
+                <span className="dshn-meta-sep">·</span>
+                <span className={`dshn-inline-status ${peer.status}`}>
+                  {formatPeerStatusLabel(peer.status)}
+                </span>
+              </>
             )}
           </div>
           <div className="dshn-sub">
             {peer.role}
             {peer.model ? ` · ${peer.model}` : ''}
-            {peer.lastError ? ` · 错误: ${peer.lastError}` : ''}
+            {peer.reasoningEffort ? ` · ${formatReasoningEffortShortLabel(peer.reasoningEffort)}` : ''}
           </div>
+          {peer.lastError && (
+            <div className="dshn-sub-error" title={peer.lastError}>
+              {peer.lastError}
+            </div>
+          )}
         </div>
-        <div className="dshn-actions" onClick={(e) => e.stopPropagation()}>
+        <div className="dshn-row-actions" onClick={(e) => e.stopPropagation()}>
+          {peer.status !== 'closed' && (
+            <button
+              type="button"
+              className="dshn-icon-btn"
+              title="分叉此节点"
+              aria-label="分叉此节点"
+              onClick={() => onForkPeer(peer.peerId)}
+            >
+              <Icon name="GitBranch" size={13} />
+            </button>
+          )}
           {peer.status === 'running' && (
             <button
               type="button"
-              className="dshn-btn"
+              className="dshn-icon-btn"
               title="中止当前轮次"
+              aria-label="中止当前轮次"
               onClick={() => {
                 setActionError('');
                 void controlPeerApi(snapshot.nexus.id, peer.peerId, 'cancel')
@@ -486,14 +709,15 @@ function PeerListView({
                   .catch((err) => setActionError(err instanceof Error ? err.message : String(err)));
               }}
             >
-              <Icon name="Stop" size={12} />
+              <Icon name="Stop" size={13} />
             </button>
           )}
           {peer.status !== 'closed' && (
             <button
               type="button"
-              className="dshn-btn danger"
+              className="dshn-icon-btn danger"
               title="关闭归档节点"
+              aria-label="关闭归档节点"
               onClick={() => {
                 setActionError('');
                 void controlPeerApi(snapshot.nexus.id, peer.peerId, 'close')
@@ -501,7 +725,7 @@ function PeerListView({
                   .catch((err) => setActionError(err instanceof Error ? err.message : String(err)));
               }}
             >
-              <Icon name="Close" size={12} />
+              <Icon name="Close" size={13} />
             </button>
           )}
         </div>
@@ -512,13 +736,31 @@ function PeerListView({
   return (
     <div className="dshn-body">
       {actionError && <div className="dshn-error">{actionError}</div>}
-      <div className="dshn-sub">共享目录: {snapshot.nexus.cwd}</div>
-      {topPeers.map((peer) => (
-        <React.Fragment key={peer.peerId}>
-          {renderRow(peer, false)}
-          {(oneShotsByParent.get(peer.peerId) ?? []).map((child) => renderRow(child, true))}
-        </React.Fragment>
-      ))}
+      <div className="dshn-cwd-bar">
+        <div className="dshn-cwd-main">
+          <Icon name="Folder" size={13} />
+          <span className="dshn-cwd-path" title={snapshot.nexus.cwd}>
+            {snapshot.nexus.cwd}
+          </span>
+        </div>
+        <button
+          type="button"
+          className="dshn-icon-btn"
+          onClick={handleCopyCwd}
+          title={copied ? '已复制工作区路径' : '复制工作区路径'}
+          aria-label="复制工作区路径"
+        >
+          <Icon name={copied ? 'Check' : 'Copy'} size={13} />
+        </button>
+      </div>
+      <div className="dshn-list">
+        {topPeers.map((peer) => (
+          <React.Fragment key={peer.peerId}>
+            {renderRow(peer, false)}
+            {(oneShotsByParent.get(peer.peerId) ?? []).map((child) => renderRow(child, true))}
+          </React.Fragment>
+        ))}
+      </div>
     </div>
   );
 }

@@ -112,6 +112,7 @@ export function buildNexusToolCatalog(coordinator: NexusCoordinator): NexusToolS
           alias: { type: 'string', description: '分叉目标节点唯一短名。' },
           harness: { type: 'string', enum: ['dsh-native', 'codex', 'agy-acp', 'claude-code'] },
           model: { type: 'string' },
+          reasoningEffort: { type: 'string', description: '可选思考强度。' },
           role: { type: 'string' },
           prompt: { type: 'string', description: '分叉后执行的首轮任务指令。' },
           lifecycle: {
@@ -128,6 +129,7 @@ export function buildNexusToolCatalog(coordinator: NexusCoordinator): NexusToolS
             alias: z.string().min(1),
             harness: HARNESS_SCHEMA.optional(),
             model: z.string().optional(),
+            reasoningEffort: z.string().optional(),
             role: z.string().optional(),
             prompt: z.string().min(1),
             lifecycle: LIFECYCLE_SCHEMA.optional(),
@@ -138,6 +140,7 @@ export function buildNexusToolCatalog(coordinator: NexusCoordinator): NexusToolS
           alias: parsed.alias,
           harness: parsed.harness as HarnessId | undefined,
           model: parsed.model,
+          reasoningEffort: parsed.reasoningEffort,
           role: parsed.role,
           prompt: parsed.prompt,
           lifecycle: (parsed.lifecycle ?? 'peer') as PeerLifecycle,

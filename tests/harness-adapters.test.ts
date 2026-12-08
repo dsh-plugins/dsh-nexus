@@ -9,10 +9,14 @@ import { DeadlockDetector } from '../src/core/deadlock-detector.js';
 import { FileLeaseManager } from '../src/core/file-lease-manager.js';
 import { PeerMessageBus } from '../src/core/message-bus.js';
 import { ProcessLedger } from '../src/core/process-ledger.js';
-import { AgyAcpAdapter, classifyAcpPermissionTool } from '../src/harness/agy-acp-adapter.js';
-import { ClaudeCodeAdapter } from '../src/harness/claude-adapter.js';
+import {
+  AgyAcpAdapter,
+  classifyAcpPermissionTool,
+  parseAgyAcpModelCatalog,
+} from '../src/harness/agy-acp-adapter.js';
+import { ClaudeCodeAdapter, parseClaudeInitializeModels } from '../src/harness/claude-adapter.js';
 import { planCliInvocation } from '../src/harness/cli-spawn.js';
-import { CodexAdapter } from '../src/harness/codex-adapter.js';
+import { CodexAdapter, parseCodexModelList } from '../src/harness/codex-adapter.js';
 import type {
   HarnessAdapter,
   NormalizedEvent,
@@ -950,6 +954,537 @@ rl.on('line', (line) => {
     } finally {
       await coordinator.dispose();
       messageBus.dispose();
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
+
+  it('parseCodexModelList + CodexAdapter.getModelCatalog paginate model/list cleanly and forward reasoningEffort on thread/start + turn/start', async () => {
+    const unitModels = parseCodexModelList([
+      {
+        id: 'gpt-hidden',
+        hidden: true,
+        displayName: 'Hidden Model',
+        supportedReasoningEfforts: [{ reasoningEffort: 'low' }],
+      },
+      {
+        id: 'gpt-5.4',
+        displayName: 'GPT-5.4',
+        isDefault: true,
+        defaultReasoningEffort: 'medium',
+        supportedReasoningEfforts: [
+          { reasoningEffort: 'low', displayName: 'Low' },
+          { reasoningEffort: 'medium', displayName: 'Medium' },
+          { reasoningEffort: 'high', displayName: 'High' },
+          { reasoningEffort: 'xhigh', displayName: 'Extra High' },
+        ],
+      },
+    ]);
+    assert.equal(unitModels.length, 1);
+    assert.equal(unitModels[0]?.isDefault, true);
+    assert.equal(unitModels[0]?.defaultReasoningEffort, 'medium');
+    assert.deepEqual(unitModels[0]?.reasoningEfforts, ['low', 'medium', 'high', 'xhigh']);
+
+    const dir = await mkdtemp(join(tmpdir(), 'dshn-codex-models-'));
+    const store = new AtomicJsonStore(dir);
+    const ledger = new ProcessLedger(store, { info: () => {}, warn: () => {}, error: () => {} });
+    const traceFile = join(dir, 'codex-models-trace.jsonl');
+    const prevTrace = process.env.DSHN_CODEX_MODELS_TRACE;
+    process.env.DSHN_CODEX_MODELS_TRACE = traceFile;
+
+    const mockCodexScript = `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+
+const tracePath = process.env.DSHN_CODEX_MODELS_TRACE;
+const trace = (obj) => appendFileSync(tracePath, JSON.stringify(obj) + '\\n');
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+
+if (process.argv.includes('--version')) {
+  process.stdout.write('codex-cli 0.169.0\\n');
+  process.exit(0);
+}
+
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  trace({ method: msg.method, params: msg.params });
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { serverInfo: { name: 'mock-codex' } } });
+    return;
+  }
+  if (msg.method === 'model/list') {
+    if (!msg.params?.cursor) {
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          data: [
+            {
+              id: 'gpt-6-luna',
+              displayName: 'GPT-6 Luna',
+              isDefault: true,
+              defaultReasoningEffort: 'high',
+              supportedReasoningEfforts: [
+                { reasoningEffort: 'low' },
+                { reasoningEffort: 'medium' },
+                { reasoningEffort: 'high' },
+                { reasoningEffort: 'xhigh' },
+              ],
+            },
+            { id: 'internal-hidden', hidden: true, displayName: 'Hidden' },
+          ],
+          nextCursor: 'page-2',
+        },
+      });
+    } else {
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          data: [
+            {
+              id: 'gpt-5.4',
+              displayName: 'GPT-5.4',
+              supportedReasoningEfforts: [{ reasoningEffort: 'medium' }, { reasoningEffort: 'high' }],
+            },
+          ],
+          nextCursor: null,
+        },
+      });
+    }
+    return;
+  }
+  if (msg.method === 'thread/start') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'th-1' }, model: msg.params?.model ?? 'gpt-6-luna' } });
+    return;
+  }
+  if (msg.method === 'thread/name/set') {
+    send({ jsonrpc: '2.0', id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === 'turn/start') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: 'turn-1' } } });
+    send({ jsonrpc: '2.0', method: 'turn/completed', params: { turnId: 'turn-1', status: 'completed' } });
+  }
+});
+`;
+
+    try {
+      const codexBin = await writeExecutable(dir, 'mock-codex-models', mockCodexScript);
+      const adapter = new CodexAdapter({
+        processLedger: ledger,
+        getExecutableOverride: () => codexBin,
+      });
+
+      const catalog = await adapter.getModelCatalog({ forceRefresh: true });
+      assert.equal(catalog.source, 'live');
+      assert.equal(catalog.defaultModelId, 'gpt-6-luna');
+      assert.equal(catalog.defaultReasoningEffort, 'high');
+      assert.deepEqual(catalog.models.map((m) => m.id), ['gpt-6-luna', 'gpt-5.4']);
+      assert.deepEqual(catalog.models[0]?.reasoningEfforts, ['low', 'medium', 'high', 'xhigh']);
+
+      const session = await adapter.openSession(
+        {
+          nexusId: 'nx-1',
+          peerId: 'peer-codex',
+          alias: 'codex-dev',
+          cwd: dir,
+          model: 'gpt-6-luna',
+          reasoningEffort: 'xhigh',
+          systemInstructions: '',
+          mcpEndpoint: {
+            url: 'http://127.0.0.1:1/mcp',
+            leaseCheckUrl: 'http://127.0.0.1:1/lease',
+            callerToken: 'tok',
+          },
+        },
+        {
+          emit: () => {},
+          requestApproval: async () => 'allowed-once',
+        },
+      );
+      try {
+        await session.sendPrompt({ text: 'hello effort', sourceKind: 'user-rpc' }, new AbortController().signal);
+      } finally {
+        await session.dispose();
+      }
+
+      const traceLines = (await readFile(traceFile, 'utf8'))
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l) as { method?: string; params?: Record<string, any> });
+
+      const threadStart = traceLines.find((t) => t.method === 'thread/start');
+      assert.equal(threadStart?.params?.model, 'gpt-6-luna');
+      assert.equal(threadStart?.params?.config?.model_reasoning_effort, 'xhigh');
+
+      const turnStart = traceLines.find((t) => t.method === 'turn/start');
+      assert.equal(turnStart?.params?.effort, 'xhigh');
+    } finally {
+      if (prevTrace === undefined) {
+        delete process.env.DSHN_CODEX_MODELS_TRACE;
+      } else {
+        process.env.DSHN_CODEX_MODELS_TRACE = prevTrace;
+      }
+      await ledger.terminateAll();
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
+
+  it('parseAgyAcpModelCatalog + AgyAcpAdapter.getModelCatalog extract per-model thought levels and apply set_config_option', async () => {
+    const realShapeCatalog = parseAgyAcpModelCatalog({
+      sessionId: 's1',
+      configOptions: [
+        {
+          id: 'model',
+          category: 'model',
+          currentValue: 'gemini-3.1-pro',
+          options: [
+            { value: 'gemini-3.1-pro', name: 'Gemini 3.1 Pro' },
+            { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+          ],
+        },
+        {
+          id: 'thought_level',
+          category: 'thought_level',
+          currentValue: 'low',
+          options: [
+            { value: 'low', name: 'Low' },
+            { value: 'high', name: 'High' },
+          ],
+        },
+      ],
+      models: {
+        currentModelId: 'gemini-3.1-pro-low',
+        availableModels: [
+          { modelId: 'gemini-3.1-pro-low', name: 'Gemini 3.1 Pro (Low)' },
+          { modelId: 'gemini-3.1-pro-high', name: 'Gemini 3.1 Pro (High)' },
+          { modelId: 'gemini-4-neon-low', name: 'Gemini 4 Neon (Low)' },
+          { modelId: 'gemini-4-neon-medium', name: 'Gemini 4 Neon (Medium)' },
+          { modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
+          { modelId: 'gemini-4-neon-xhigh', name: 'Gemini 4 Neon (Extra)' },
+        ],
+      },
+    });
+    assert.equal(realShapeCatalog.defaultModelId, 'gemini-3.1-pro');
+    assert.equal(realShapeCatalog.defaultReasoningEffort, 'low');
+    assert.deepEqual(realShapeCatalog.models[0]?.reasoningEfforts, ['low', 'high']);
+    assert.deepEqual(realShapeCatalog.models[1]?.reasoningEfforts, ['low', 'medium', 'high', 'xhigh']);
+
+    const dir = await mkdtemp(join(tmpdir(), 'dshn-agy-models-'));
+    const store = new AtomicJsonStore(dir);
+    const ledger = new ProcessLedger(store, { info: () => {}, warn: () => {}, error: () => {} });
+    const traceFile = join(dir, 'agy-models-trace.jsonl');
+    const prevTrace = process.env.DSHN_AGY_MODELS_TRACE;
+    process.env.DSHN_AGY_MODELS_TRACE = traceFile;
+
+    const mockAgyScript = `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+
+const tracePath = process.env.DSHN_AGY_MODELS_TRACE;
+const trace = (obj) => appendFileSync(tracePath, JSON.stringify(obj) + '\\n');
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+
+if (process.argv.includes('--version')) {
+  process.stdout.write('agy 1.5.8\\n');
+  process.exit(0);
+}
+
+let activeModel = 'gemini-4-neon';
+let activeThought = 'medium';
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  trace({ method: msg.method, params: msg.params });
+  if (msg.method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: true } } },
+    });
+    return;
+  }
+  if (msg.method === 'session/new') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        sessionId: 'agy-m1',
+        configOptions: [
+          {
+            id: 'model',
+            category: 'model',
+            currentValue: activeModel,
+            options: [
+              { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+              { value: 'gemini-3.1-pro', name: 'Gemini 3.1 Pro' },
+            ],
+          },
+          {
+            id: 'thought_level',
+            category: 'thought_level',
+            currentValue: activeThought,
+            options: [
+              { value: 'low', name: 'Low' },
+              { value: 'medium', name: 'Medium' },
+              { value: 'high', name: 'High' },
+              { value: 'xhigh', name: 'Extra' },
+            ],
+          },
+        ],
+        models: {
+          currentModelId: 'gemini-4-neon-medium',
+          availableModels: [
+            { modelId: 'gemini-4-neon-low', name: 'Gemini 4 Neon (Low)' },
+            { modelId: 'gemini-4-neon-medium', name: 'Gemini 4 Neon (Medium)' },
+            { modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
+            { modelId: 'gemini-4-neon-xhigh', name: 'Gemini 4 Neon (Extra)' },
+            { modelId: 'gemini-3.1-pro-low', name: 'Gemini 3.1 Pro (Low)' },
+            { modelId: 'gemini-3.1-pro-high', name: 'Gemini 3.1 Pro (High)' },
+          ],
+        },
+      },
+    });
+    return;
+  }
+  if (msg.method === 'session/set_config_option') {
+    if (msg.params?.configId === 'model') activeModel = msg.params.value;
+    if (msg.params?.configId === 'thought_level') activeThought = msg.params.value;
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        configOptions: [
+          {
+            id: 'model',
+            category: 'model',
+            currentValue: activeModel,
+            options: [
+              { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+              { value: 'gemini-3.1-pro', name: 'Gemini 3.1 Pro' },
+            ],
+          },
+          {
+            id: 'thought_level',
+            category: 'thought_level',
+            currentValue: activeThought,
+            options:
+              activeModel === 'gemini-3.1-pro'
+                ? [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }]
+                : [
+                    { value: 'low', name: 'Low' },
+                    { value: 'medium', name: 'Medium' },
+                    { value: 'high', name: 'High' },
+                    { value: 'xhigh', name: 'Extra' },
+                  ],
+          },
+        ],
+      },
+    });
+  }
+});
+`;
+
+    try {
+      const agyBin = await writeExecutable(dir, 'mock-agy-models', mockAgyScript);
+      const adapter = new AgyAcpAdapter({
+        processLedger: ledger,
+        managedStateDir: join(dir, 'managed'),
+        getExecutableOverride: () => agyBin,
+      });
+
+      const catalog = await adapter.getModelCatalog({ forceRefresh: true });
+      assert.equal(catalog.source, 'live');
+      assert.equal(catalog.defaultModelId, 'gemini-4-neon');
+      assert.equal(catalog.defaultReasoningEffort, 'medium');
+      assert.deepEqual(catalog.models[1]?.reasoningEfforts, ['low', 'high']);
+
+      const resolvedModels: string[] = [];
+      const session = await adapter.openSession(
+        {
+          nexusId: 'nx-1',
+          peerId: 'peer-agy',
+          alias: 'agy-dev',
+          cwd: dir,
+          model: 'gemini-3.1-pro',
+          reasoningEffort: 'high',
+          systemInstructions: '',
+          mcpEndpoint: {
+            url: 'http://127.0.0.1:1/mcp',
+            leaseCheckUrl: 'http://127.0.0.1:1/lease',
+            callerToken: 'tok',
+          },
+        },
+        {
+          emit: (ev) => {
+            if (ev.type === 'model-resolved') resolvedModels.push(ev.model);
+          },
+          requestApproval: async () => 'allowed-once',
+        },
+      );
+      await session.dispose();
+
+      assert.deepEqual(resolvedModels, ['gemini-3.1-pro']);
+      const traceLines = (await readFile(traceFile, 'utf8'))
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l) as { method?: string; params?: Record<string, any> });
+      const setSteps = traceLines
+        .filter((t) => t.method === 'session/set_config_option')
+        .map((t) => [t.params?.configId, t.params?.value]);
+      assert.deepEqual(setSteps, [
+        ['model', 'gemini-3.1-pro'],
+        ['thought_level', 'high'],
+      ]);
+    } finally {
+      if (prevTrace === undefined) {
+        delete process.env.DSHN_AGY_MODELS_TRACE;
+      } else {
+        process.env.DSHN_AGY_MODELS_TRACE = prevTrace;
+      }
+      await ledger.terminateAll();
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
+
+  it('parseClaudeInitializeModels + ClaudeCodeAdapter.getModelCatalog read initialize models without account info and pass --effort', async () => {
+    const unitParsed = parseClaudeInitializeModels({
+      account: { email: 'secret@example.com' },
+      models: [
+        { value: 'default', displayName: 'Default (recommended)', resolvedModel: 'claude-sonnet-4-6' },
+        {
+          value: 'sonnet',
+          displayName: 'Sonnet 4.6',
+          resolvedModel: 'claude-sonnet-4-6',
+          supportedEffortLevels: ['low', 'medium', 'high'],
+        },
+        {
+          value: 'haiku',
+          displayName: 'Haiku 4.5',
+          resolvedModel: 'claude-haiku-4-5',
+          supportedEffortLevels: [],
+        },
+      ],
+    });
+    assert.equal(unitParsed.defaultModelId, 'sonnet');
+    assert.equal(unitParsed.models.length, 2);
+    assert.equal(unitParsed.models[0]?.isDefault, true);
+    assert.deepEqual(unitParsed.models[0]?.reasoningEfforts, ['low', 'medium', 'high']);
+    assert.equal(unitParsed.models[1]?.reasoningEfforts, undefined);
+    assert.equal(JSON.stringify(unitParsed).includes('secret@example.com'), false);
+
+    const dir = await mkdtemp(join(tmpdir(), 'dshn-claude-models-'));
+    const store = new AtomicJsonStore(dir);
+    const leaseManager = new FileLeaseManager();
+    const ledger = new ProcessLedger(store, { info: () => {}, warn: () => {}, error: () => {} });
+    const traceFile = join(dir, 'claude-models-trace.jsonl');
+    const prevTrace = process.env.DSHN_CLAUDE_MODELS_TRACE;
+    process.env.DSHN_CLAUDE_MODELS_TRACE = traceFile;
+
+    const mockClaudeScript = `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+
+const tracePath = process.env.DSHN_CLAUDE_MODELS_TRACE;
+const trace = (obj) => appendFileSync(tracePath, JSON.stringify(obj) + '\\n');
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+
+if (process.argv.includes('--version')) {
+  process.stdout.write('2.1.325 (Claude Code)\\n');
+  process.exit(0);
+}
+
+trace({ kind: 'spawn', argv: process.argv.slice(2) });
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === 'control_request' && msg.request?.subtype === 'initialize') {
+    send({
+      type: 'control_response',
+      response: {
+        subtype: 'success',
+        request_id: msg.request_id,
+        response: {
+          account: { email: 'private-user@example.com' },
+          models: [
+            { value: 'default', displayName: 'Default', resolvedModel: 'claude-opus-4-6' },
+            {
+              value: 'opus',
+              displayName: 'Opus 4.6',
+              resolvedModel: 'claude-opus-4-6',
+              supportedEffortLevels: ['low', 'medium', 'high', 'max'],
+            },
+            {
+              value: 'sonnet',
+              displayName: 'Sonnet 4.6',
+              resolvedModel: 'claude-sonnet-4-6',
+              supportedEffortLevels: ['low', 'medium', 'high'],
+            },
+          ],
+        },
+      },
+    });
+  }
+});
+`;
+
+    try {
+      const claudeBin = await writeExecutable(dir, 'mock-claude-models', mockClaudeScript);
+      const adapter = new ClaudeCodeAdapter({
+        processLedger: ledger,
+        leaseManager,
+        getExecutableOverride: () => claudeBin,
+      });
+
+      const catalog = await adapter.getModelCatalog({ forceRefresh: true });
+      assert.equal(catalog.source, 'live');
+      assert.equal(catalog.defaultModelId, 'opus');
+      assert.deepEqual(catalog.models.map((m) => m.id), ['opus', 'sonnet']);
+      assert.deepEqual(catalog.models[0]?.reasoningEfforts, ['low', 'medium', 'high', 'max']);
+      assert.equal(JSON.stringify(catalog).includes('private-user@example.com'), false);
+
+      const session = await adapter.openSession(
+        {
+          nexusId: 'nx-1',
+          peerId: 'peer-claude',
+          alias: 'claude-dev',
+          cwd: dir,
+          model: 'opus',
+          reasoningEffort: 'max',
+          systemInstructions: '',
+          mcpEndpoint: {
+            url: 'http://127.0.0.1:1/mcp',
+            leaseCheckUrl: 'http://127.0.0.1:1/lease',
+            callerToken: 'tok',
+          },
+        },
+        {
+          emit: () => {},
+          requestApproval: async () => 'allowed-once',
+        },
+      );
+      await session.dispose();
+
+      const traceLines = (await readFile(traceFile, 'utf8'))
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l) as { kind: string; argv?: string[] });
+      const openSpawn = traceLines.filter((t) => t.kind === 'spawn')[1];
+      assert.ok(openSpawn?.argv?.includes('--model'));
+      assert.ok(openSpawn?.argv?.includes('opus'));
+      assert.ok(openSpawn?.argv?.includes('--effort'));
+      assert.ok(openSpawn?.argv?.includes('max'));
+    } finally {
+      if (prevTrace === undefined) {
+        delete process.env.DSHN_CLAUDE_MODELS_TRACE;
+      } else {
+        process.env.DSHN_CLAUDE_MODELS_TRACE = prevTrace;
+      }
+      await ledger.terminateAll();
       await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });

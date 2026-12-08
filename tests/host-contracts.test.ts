@@ -13,7 +13,11 @@ import {
   ProcessLedger,
 } from '../src/core/index.js';
 import { buildNexusToolCatalog, toLosslessJsonRecord } from '../src/mcp/tool-catalog.js';
-import { extractWritePathsFromToolArgs, jsonSchemaToDshParameterSpec } from '../src/host/index.js';
+import {
+  discoverDshNativeModels,
+  extractWritePathsFromToolArgs,
+  jsonSchemaToDshParameterSpec,
+} from '../src/host/index.js';
 import { installCompositeAgentFactory } from '../src/host/composite-factory.js';
 import { ExternalHarnessAgent, getSessionEvents } from '../src/host/external-agent.js';
 import { registerNexusHttp } from '../src/host/http.js';
@@ -1748,6 +1752,282 @@ describe('DSH 0.2.2 AgentFactory 代理、snapshotEvents、persistence.open 与�
       assert.equal(outcome2, 'rejected');
       assert.equal(coordinator.listPendingApprovals(nexus.id).length, 0);
     } finally {
+      await coordinator.dispose();
+      messageBus.dispose();
+    }
+  });
+
+  it('discoverDshNativeModels reads DSH 0.2.3+ providers/models/reasoning efforts with isolated provider failures', async () => {
+    const warnings: string[] = [];
+    const services: Record<string, unknown> = {
+      llm: {
+        listProviders: async () => [
+          { id: 'prov-ok', name: 'Provider OK' },
+          { id: 'prov-broken', name: 'Broken Provider' },
+          { id: 'prov-fast', name: 'Fast Provider' },
+        ],
+        listModels: async (providerId?: string) => {
+          if (providerId === 'prov-broken') {
+            throw new Error('upstream timeout');
+          }
+          if (providerId === 'prov-ok') {
+            return [{ id: 'reasoner', name: 'Deep Reasoner', description: 'Reasoning model' }];
+          }
+          if (providerId === 'prov-fast') {
+            return [{ id: 'chat', name: 'Quick Chat' }];
+          }
+          return [];
+        },
+        resolveModelInfo: async (providerId: string, modelId: string) => {
+          if (providerId === 'prov-ok' && modelId === 'reasoner') {
+            return {
+              reasoning: {
+                efforts: [
+                  { id: 'low', name: 'Low' },
+                  { id: 'high', name: 'High' },
+                ],
+                defaultEffort: 'high',
+              },
+            };
+          }
+          return {};
+        },
+      },
+      agentDefaultModel: {
+        currentSelection: () => ({
+          provider: 'prov-ok',
+          model: 'reasoner',
+          reasoningEffort: 'high',
+        }),
+      },
+    };
+
+    const fakeLoader = {
+      services: { get: (k: string) => services[k] },
+    } as unknown as HostAPI;
+
+    const catalog = await discoverDshNativeModels(fakeLoader, {
+      warn: (msg) => warnings.push(msg),
+    });
+
+    assert.equal(catalog.harness, 'dsh-native');
+    assert.equal(catalog.source, 'live');
+    assert.equal(catalog.defaultModelId, 'prov-ok/reasoner');
+    assert.equal(catalog.defaultReasoningEffort, 'high');
+    assert.equal(catalog.models.length, 2);
+    assert.deepEqual(catalog.models[0], {
+      id: 'prov-ok/reasoner',
+      name: 'Deep Reasoner',
+      provider: 'Provider OK',
+      description: 'Reasoning model',
+      isDefault: true,
+      reasoningEfforts: ['low', 'high'],
+      reasoningEffortOptions: [
+        { id: 'low', name: 'Low' },
+        { id: 'high', name: 'High' },
+      ],
+      defaultReasoningEffort: 'high',
+    });
+    assert.deepEqual(catalog.models[1], {
+      id: 'prov-fast/chat',
+      name: 'Quick Chat',
+      provider: 'Fast Provider',
+    });
+    assert.ok(catalog.warning?.includes('Broken Provider'));
+    assert.equal(warnings.length, 1);
+  });
+
+  it('registerNexusHttp serves GET /harnesses/:harness/models, forwards reasoningEffort on POST routes, and cross-harness forkPeer does not inherit incompatible model/effort', async () => {
+    const refreshCalls: boolean[] = [];
+    const mockCodexAdapter: HarnessAdapter = {
+      id: 'codex',
+      capabilities: {
+        supportsStreaming: true,
+        supportsReasoningStream: true,
+        supportsNativeTools: false,
+        supportsHttpMcp: true,
+        supportsSteerInTurn: true,
+        supportsSessionResume: true,
+        supportsNativeFork: true,
+        subagentBlockerMode: 'cli-flag',
+      },
+      probeAvailability: async () => ({
+        harness: 'codex',
+        available: true,
+        version: '0.169.0',
+        diagnostics: {},
+      }),
+      listModels: async (opts) => (await mockCodexAdapter.getModelCatalog!(opts)).models,
+      getModelCatalog: async (opts) => {
+        refreshCalls.push(Boolean(opts?.forceRefresh));
+        return {
+          harness: 'codex',
+          defaultModelId: 'gpt-5.4',
+          defaultReasoningEffort: 'medium',
+          source: 'live',
+          models: [
+            {
+              id: 'gpt-5.4',
+              name: 'GPT-5.4',
+              isDefault: true,
+              reasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+              defaultReasoningEffort: 'medium',
+            },
+          ],
+        };
+      },
+      openSession: async (spec, sink) => ({
+        peerId: spec.peerId,
+        nativeHandle: `th-${spec.peerId}`,
+        sendPrompt: async () => sink.emit({ type: 'turn-completed', status: 'completed', answerText: 'ok' }),
+        cancelTurn: async () => {},
+        dispose: async () => {},
+      }),
+    };
+
+    const { coordinator, messageBus } = createTestCoordinator(
+      'dshn-http-models',
+      new Map<any, HarnessAdapter>([
+        ['dsh-native', new DshNativeAdapter()],
+        ['codex', mockCodexAdapter],
+      ]),
+    );
+
+    coordinator.attachHostBridge({
+      async createPeerSession({ peer }) {
+        return {
+          peerId: peer.peerId,
+          sendPrompt: async () => {},
+          cancelTurn: async () => {},
+          readEvents: () => [],
+          readTranscriptSummary: () => ({ cursor: 0, summaryText: '', modifiedFiles: [] }),
+          dispose: async () => {},
+        };
+      },
+      async ensureLivePeerHost() {
+        throw new Error('not expected');
+      },
+      async readSessionEvents() {
+        return [
+          { type: 'turn/start', seq: 0, data: { turn: 1 } },
+          { type: 'user/message', seq: 1, data: { content: 'hi' } },
+          { type: 'turn/end', seq: 2, data: { turn: 1, reason: { kind: 'completed' } } },
+        ];
+      },
+    });
+
+    let routeHandler: ((req: any, res: any, peer?: any) => void) | undefined;
+    const fakeLoader = {
+      services: { get: () => undefined },
+      web: {
+        register(_prefix: string, handler: (req: any, res: any, peer?: any) => void) {
+          routeHandler = handler;
+          return () => {};
+        },
+      },
+    } as unknown as HostAPI;
+
+    const disposeHttp = registerNexusHttp(fakeLoader, coordinator, { error: () => {} });
+    assert.ok(routeHandler);
+
+    const validAc = new AbortController();
+    const invokeReq = async (method: 'GET' | 'POST', urlPath: string, body?: unknown) => {
+      const req = Object.assign(new EventEmitter(), {
+        method,
+        url: urlPath,
+        headers: { host: '127.0.0.1:3080' },
+        [Symbol.asyncIterator]: async function* () {
+          if (body !== undefined) {
+            yield Buffer.from(JSON.stringify(body), 'utf8');
+          }
+        },
+      });
+      return new Promise<{ status: number; body: any }>((resolvePromise) => {
+        let status = 200;
+        const res = {
+          destroyed: false,
+          writableEnded: false,
+          writeHead(code: number) {
+            status = code;
+          },
+          end(chunk?: string) {
+            this.writableEnded = true;
+            resolvePromise({ status, body: chunk ? JSON.parse(chunk) : null });
+          },
+        };
+        routeHandler!(req, res, { principal: { kind: 'owner' }, signal: validAc.signal });
+      });
+    };
+
+    try {
+      const normalModels = await invokeReq('GET', '/_dsh/dsh-nexus/harnesses/codex/models');
+      assert.equal(normalModels.status, 200);
+      assert.equal(normalModels.body.harness, 'codex');
+      assert.equal(normalModels.body.defaultModelId, 'gpt-5.4');
+
+      const refreshedModels = await invokeReq('GET', '/_dsh/dsh-nexus/harnesses/codex/models?refresh=1');
+      assert.equal(refreshedModels.status, 200);
+      assert.deepEqual(refreshCalls, [false, true]);
+
+      const invalidHarness = await invokeReq('GET', '/_dsh/dsh-nexus/harnesses/unknown/models');
+      assert.equal(invalidHarness.status, 400);
+
+      const createdRes = await invokeReq('POST', '/_dsh/dsh-nexus/nexuses', {
+        name: 'EffortMesh',
+        cwd: '/tmp',
+        initialPeer: {
+          alias: 'lead',
+          harness: 'dsh-native',
+          role: 'architect',
+          model: 'deepseek-reasoner',
+          reasoningEffort: 'high',
+        },
+      });
+      assert.equal(createdRes.status, 201);
+      const nexusId = createdRes.body.nexus.id as string;
+      const leadPeer = createdRes.body.nexus.peers[0];
+      assert.equal(leadPeer.model, 'deepseek-reasoner');
+      assert.equal(leadPeer.reasoningEffort, 'high');
+
+      const spawnedRes = await invokeReq('POST', `/_dsh/dsh-nexus/nexuses/${nexusId}/peers`, {
+        alias: 'codex-worker',
+        harness: 'codex',
+        role: 'worker',
+        model: 'gpt-5.4',
+        reasoningEffort: 'medium',
+      });
+      assert.equal(spawnedRes.status, 201);
+      assert.equal(spawnedRes.body.peer.model, 'gpt-5.4');
+      assert.equal(spawnedRes.body.peer.reasoningEffort, 'medium');
+
+      // Cross-harness fork without explicit model/reasoningEffort must NOT inherit sourcePeer's dsh-native model/effort
+      const crossForkRes = await invokeReq('POST', `/_dsh/dsh-nexus/nexuses/${nexusId}/fork`, {
+        fromPeer: leadPeer.peerId,
+        alias: 'codex-cross',
+        harness: 'codex',
+        prompt: 'help analyze',
+        lifecycle: 'peer',
+      });
+      assert.equal(crossForkRes.status, 201);
+      assert.equal(crossForkRes.body.peer.harness, 'codex');
+      assert.equal(crossForkRes.body.peer.model, undefined);
+      assert.equal(crossForkRes.body.peer.reasoningEffort, undefined);
+
+      // Cross-harness fork with explicit model & reasoningEffort preserves both
+      const explicitForkRes = await invokeReq('POST', `/_dsh/dsh-nexus/nexuses/${nexusId}/fork`, {
+        fromPeer: leadPeer.peerId,
+        alias: 'codex-explicit',
+        harness: 'codex',
+        model: 'gpt-5.4',
+        reasoningEffort: 'xhigh',
+        prompt: 'deep analyze',
+        lifecycle: 'peer',
+      });
+      assert.equal(explicitForkRes.status, 201);
+      assert.equal(explicitForkRes.body.peer.model, 'gpt-5.4');
+      assert.equal(explicitForkRes.body.peer.reasoningEffort, 'xhigh');
+    } finally {
+      disposeHttp();
       await coordinator.dispose();
       messageBus.dispose();
     }

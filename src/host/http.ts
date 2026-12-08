@@ -3,6 +3,8 @@ import type { HostAPI } from '@dsh-plugin/dsh-loader';
 import type { NexusCoordinator } from '../core/coordinator.js';
 import { NEXUS_API_PREFIX, type HarnessId, type PeerLifecycle } from '../protocol/types.js';
 
+const VALID_HARNESS_IDS = new Set<string>(['dsh-native', 'codex', 'agy-acp', 'claude-code']);
+
 interface DshWebPeerScope {
   principal?: { kind?: string };
   signal?: AbortSignal;
@@ -119,9 +121,23 @@ export function registerNexusHttp(
         }
 
         // GET /_dsh/dsh-nexus/harnesses
-        if (req.method === 'GET' && parts[0] === 'harnesses') {
+        if (req.method === 'GET' && parts[0] === 'harnesses' && parts.length === 1) {
           const harnesses = await coordinator.probeAllHarnesses();
           reply(res, 200, { harnesses });
+          return;
+        }
+
+        // GET /_dsh/dsh-nexus/harnesses/:harness/models
+        if (req.method === 'GET' && parts[0] === 'harnesses' && parts[1] && parts[2] === 'models' && parts.length === 3) {
+          const harnessRaw = parts[1];
+          if (!VALID_HARNESS_IDS.has(harnessRaw)) {
+            reply(res, 400, { error: `不支持的 Harness 类型：${harnessRaw}` });
+            return;
+          }
+          const refreshParam = url.searchParams.get('refresh');
+          const forceRefresh = refreshParam === '1' || refreshParam === 'true';
+          const catalog = await coordinator.listHarnessModels(harnessRaw as HarnessId, { forceRefresh });
+          reply(res, 200, catalog);
           return;
         }
 
@@ -177,6 +193,7 @@ export function registerNexusHttp(
                   harness: HarnessId;
                   role: string;
                   model?: string;
+                  reasoningEffort?: string;
                   prompt?: string;
                 })
               : undefined;
@@ -200,6 +217,10 @@ export function registerNexusHttp(
             harness: String(body.harness ?? 'dsh-native') as HarnessId,
             role: String(body.role ?? 'general-peer'),
             model: typeof body.model === 'string' && body.model ? body.model : undefined,
+            reasoningEffort:
+              typeof body.reasoningEffort === 'string' && body.reasoningEffort
+                ? body.reasoningEffort
+                : undefined,
             prompt: typeof body.prompt === 'string' ? body.prompt : undefined,
           });
           reply(res, 201, { peer });
@@ -214,6 +235,10 @@ export function registerNexusHttp(
             alias: String(body.alias ?? ''),
             harness: typeof body.harness === 'string' && body.harness ? (body.harness as HarnessId) : undefined,
             model: typeof body.model === 'string' && body.model ? body.model : undefined,
+            reasoningEffort:
+              typeof body.reasoningEffort === 'string' && body.reasoningEffort
+                ? body.reasoningEffort
+                : undefined,
             role: typeof body.role === 'string' ? body.role : undefined,
             prompt: String(body.prompt ?? '继续协助完成当前任务。'),
             lifecycle: (body.lifecycle === 'one-shot' ? 'one-shot' : 'peer') as PeerLifecycle,

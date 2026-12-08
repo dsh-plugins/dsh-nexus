@@ -5,13 +5,52 @@ import type {
   HarnessAvailability,
   HarnessCapabilities,
   HarnessLaunchSpec,
+  HarnessModelCatalog,
   HarnessModelInfo,
   HarnessSession,
   NormalizedEventSink,
   NormalizedPrompt,
+  ReasoningEffortOption,
 } from '../protocol/types.js';
 import { execCliFile, spawnCli } from './cli-spawn.js';
 import { LineRpcChannel, TailRingBuffer, type JsonRpcMessage } from './line-rpc.js';
+
+const CODEX_MODEL_CATALOG_TTL_MS = 60_000;
+
+const FALLBACK_CODEX_MODELS: readonly HarnessModelInfo[] = [
+  {
+    id: 'gpt-5.4',
+    name: 'GPT-5.4',
+    reasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+    reasoningEffortOptions: [
+      { id: 'low' },
+      { id: 'medium' },
+      { id: 'high' },
+      { id: 'xhigh' },
+    ],
+  },
+  {
+    id: 'gpt-5.3-codex',
+    name: 'GPT-5.3 Codex',
+    reasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+    reasoningEffortOptions: [
+      { id: 'low' },
+      { id: 'medium' },
+      { id: 'high' },
+      { id: 'xhigh' },
+    ],
+  },
+  {
+    id: 'gpt-5-codex',
+    name: 'GPT-5 Codex',
+    reasoningEfforts: ['low', 'medium', 'high'],
+    reasoningEffortOptions: [
+      { id: 'low' },
+      { id: 'medium' },
+      { id: 'high' },
+    ],
+  },
+];
 
 export interface CodexAdapterOptions {
   processLedger: ProcessLedger;
@@ -40,6 +79,9 @@ export class CodexAdapter implements HarnessAdapter {
     supportsNativeFork: true,
     subagentBlockerMode: 'cli-flag',
   };
+
+  private catalogCache?: { key: string; fetchedAt: number; value: HarnessModelCatalog };
+  private catalogInFlight?: { key: string; promise: Promise<HarnessModelCatalog> };
 
   constructor(private readonly options: CodexAdapterOptions) {}
 
@@ -84,12 +126,192 @@ export class CodexAdapter implements HarnessAdapter {
     }
   }
 
-  async listModels(): Promise<HarnessModelInfo[]> {
-    return [
-      { id: 'gpt-5.4', name: 'GPT-5.4', reasoningEfforts: ['low', 'medium', 'high', 'xhigh'] },
-      { id: 'gpt-5.3-codex', name: 'GPT-5.3 Codex', reasoningEfforts: ['low', 'medium', 'high', 'xhigh'] },
-      { id: 'gpt-5-codex', name: 'GPT-5 Codex', reasoningEfforts: ['low', 'medium', 'high'] },
+  async getModelCatalog(options?: { forceRefresh?: boolean }): Promise<HarnessModelCatalog> {
+    const execInfo = this.resolveExecutable();
+    const cacheKey = JSON.stringify([execInfo.command, execInfo.prefixArgs]);
+    const now = Date.now();
+    if (
+      !options?.forceRefresh
+      && this.catalogCache
+      && this.catalogCache.key === cacheKey
+      && now - this.catalogCache.fetchedAt < CODEX_MODEL_CATALOG_TTL_MS
+    ) {
+      return this.catalogCache.value;
+    }
+
+    if (!options?.forceRefresh && this.catalogInFlight?.key === cacheKey) {
+      return this.catalogInFlight.promise;
+    }
+
+    const runDiscovery = (async (): Promise<HarnessModelCatalog> => {
+      try {
+        const items = await this.probeLiveModels(execInfo);
+        const models = parseCodexModelList(items);
+        if (models.length > 0) {
+          const def = models.find((m) => m.isDefault);
+          const catalog: HarnessModelCatalog = {
+            harness: this.id,
+            models,
+            ...(def ? { defaultModelId: def.id } : {}),
+            ...(def?.defaultReasoningEffort ? { defaultReasoningEffort: def.defaultReasoningEffort } : {}),
+            source: 'live',
+          };
+          this.catalogCache = { key: cacheKey, fetchedAt: Date.now(), value: catalog };
+          return catalog;
+        }
+        return {
+          harness: this.id,
+          models: [...FALLBACK_CODEX_MODELS],
+          source: 'fallback',
+          warning: 'codex app-server model/list 未返回可用模型，已回退内置模型列表。',
+        };
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        this.options.log?.warn(`[codex] 实时读取模型列表失败，已回退默认列表：${msg}`);
+        return {
+          harness: this.id,
+          models: [...FALLBACK_CODEX_MODELS],
+          source: 'fallback',
+          warning: `实时获取 Codex 模型失败：${msg}`,
+        };
+      }
+    })();
+
+    this.catalogInFlight = { key: cacheKey, promise: runDiscovery };
+    try {
+      return await runDiscovery;
+    } finally {
+      if (this.catalogInFlight?.promise === runDiscovery) {
+        this.catalogInFlight = undefined;
+      }
+    }
+  }
+
+  private async probeLiveModels(execInfo: {
+    command: string;
+    prefixArgs: string[];
+  }): Promise<unknown[]> {
+    const args = [
+      ...execInfo.prefixArgs,
+      'app-server',
+      '--stdio',
+      '-c',
+      'features.multi_agent=false',
+      '-c',
+      'features.multi_agent_v2=false',
     ];
+    const { child } = spawnCli(execInfo.command, args, {
+      cwd: process.cwd(),
+      env: process.env,
+    });
+
+    if (!child.stdin || !child.stdout) {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // ignore kill errors
+      }
+      throw new Error('codex app-server 未提供标准输入输出流。');
+    }
+
+    const stderrTail = new TailRingBuffer(20);
+    child.stderr?.on('data', (chunk) => stderrTail.pushChunk(chunk));
+    child.stdin.on('error', () => {});
+
+    let rpc: LineRpcChannel | undefined;
+    let onExit: ((code: number | null, signal: NodeJS.Signals | null) => void) | undefined;
+    let onError: ((err: Error) => void) | undefined;
+
+    try {
+      const earlyExit = new Promise<never>((_resolve, reject) => {
+        onError = (err) => reject(err);
+        onExit = (code, signal) => {
+          const tail = stderrTail.summary();
+          reject(
+            new Error(
+              `codex app-server 在返回 model/list 前退出 (code=${code ?? 'null'}, signal=${signal ?? 'null'})${tail ? `\n${tail}` : ''}`,
+            ),
+          );
+        };
+        child.once('error', onError);
+        child.once('exit', onExit);
+      });
+
+      rpc = new LineRpcChannel(
+        child.stdout,
+        child.stdin,
+        () => {},
+        (err, line) => {
+          this.options.log?.warn(`[codex] 探测模型时忽略非法 JSON 行: ${err.message} (${line.slice(0, 120)})`);
+        },
+      );
+      await Promise.race([
+        rpc.request(
+          'initialize',
+          {
+            clientInfo: { name: 'dsh-nexus', title: 'DSH Nexus Mesh', version: '0.1.0' },
+            capabilities: { experimentalApi: true },
+          },
+          8000,
+        ),
+        earlyExit,
+      ]);
+      rpc.notify('initialized', {});
+
+      const allItems: unknown[] = [];
+      let cursor: string | undefined;
+      for (let page = 0; page < 5; page += 1) {
+        const res = await Promise.race([
+          rpc.request(
+            'model/list',
+            { limit: 100, ...(cursor ? { cursor } : {}) },
+            8000,
+          ),
+          earlyExit,
+        ]);
+        const batch = Array.isArray(res.data)
+          ? res.data
+          : Array.isArray(res.models)
+            ? res.models
+            : [];
+        allItems.push(...batch);
+        const next = typeof res.nextCursor === 'string' && res.nextCursor.trim()
+          ? res.nextCursor.trim()
+          : undefined;
+        if (!next || batch.length === 0) break;
+        cursor = next;
+      }
+
+      return allItems;
+    } finally {
+      if (onError) child.removeListener('error', onError);
+      if (onExit) child.removeListener('exit', onExit);
+      rpc?.close();
+      try {
+        child.stdin?.end();
+      } catch {
+        // ignore stdin close errors
+      }
+      if (child.exitCode === null && !child.killed) {
+        const killTimer = setTimeout(() => {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // ignore kill errors
+          }
+        }, 300);
+        killTimer.unref?.();
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // ignore kill errors
+        }
+      }
+    }
+  }
+
+  async listModels(options?: { forceRefresh?: boolean }): Promise<HarnessModelInfo[]> {
+    return (await this.getModelCatalog(options)).models;
   }
 
   async openSession(spec: HarnessLaunchSpec, sink: NormalizedEventSink): Promise<HarnessSession> {
@@ -206,7 +428,7 @@ class CodexHarnessSession implements HarnessSession {
       });
       this.rpc.notify('initialized', {});
 
-      const codexConfigOverrides = {
+      const codexConfigOverrides: Record<string, unknown> = {
         mcp_servers: {
           dsh_nexus: {
             url: this.spec.mcpEndpoint.url,
@@ -216,6 +438,7 @@ class CodexHarnessSession implements HarnessSession {
             enabled: true,
           },
         },
+        ...(this.spec.reasoningEffort ? { model_reasoning_effort: this.spec.reasoningEffort } : {}),
       };
 
       let response: Record<string, unknown>;
@@ -293,6 +516,7 @@ class CodexHarnessSession implements HarnessSession {
       const res = await this.rpc.request('turn/start', {
         threadId: this.threadId,
         input: [{ type: 'text', text: input.text }],
+        ...(this.spec.reasoningEffort ? { effort: this.spec.reasoningEffort } : {}),
       });
       const turn = asRecord(res.turn);
       // 通知可能早于 RPC 响应到达；若本轮已结束，禁止重新将 activeTurnId 标为运行中。
@@ -624,4 +848,76 @@ function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {};
+}
+
+function pickStr(...values: unknown[]): string | undefined {
+  for (const val of values) {
+    if (typeof val === 'string' && val.trim()) {
+      return val.trim();
+    }
+  }
+  return undefined;
+}
+
+export function parseCodexModelList(items: readonly unknown[]): HarnessModelInfo[] {
+  const seen = new Set<string>();
+  const models: HarnessModelInfo[] = [];
+
+  for (const raw of items) {
+    const rec = asRecord(raw);
+    if (rec.hidden === true) continue;
+    const id = pickStr(rec.id, rec.model);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+
+    const name = pickStr(rec.displayName, rec.name, id) ?? id;
+    const description = pickStr(rec.description);
+    const isDefault = Boolean(rec.isDefault);
+    const defaultReasoningEffort = pickStr(rec.defaultReasoningEffort);
+
+    const effortsRaw = Array.isArray(rec.supportedReasoningEfforts)
+      ? rec.supportedReasoningEfforts
+      : Array.isArray(rec.reasoningEfforts)
+        ? rec.reasoningEfforts
+        : [];
+    const seenEfforts = new Set<string>();
+    const reasoningEffortOptions: ReasoningEffortOption[] = [];
+    for (const effortEntry of effortsRaw) {
+      if (typeof effortEntry === 'string' && effortEntry.trim()) {
+        const eid = effortEntry.trim();
+        if (!seenEfforts.has(eid)) {
+          seenEfforts.add(eid);
+          reasoningEffortOptions.push({ id: eid });
+        }
+        continue;
+      }
+      const eRec = asRecord(effortEntry);
+      const eid = pickStr(eRec.reasoningEffort, eRec.effort, eRec.id);
+      if (!eid || seenEfforts.has(eid)) continue;
+      seenEfforts.add(eid);
+      const ename = pickStr(eRec.displayName, eRec.name);
+      const edesc = pickStr(eRec.description);
+      reasoningEffortOptions.push({
+        id: eid,
+        ...(ename ? { name: ename } : {}),
+        ...(edesc ? { description: edesc } : {}),
+      });
+    }
+
+    models.push({
+      id,
+      name,
+      ...(description ? { description } : {}),
+      ...(isDefault ? { isDefault: true } : {}),
+      ...(reasoningEffortOptions.length > 0
+        ? {
+            reasoningEfforts: reasoningEffortOptions.map((o) => o.id),
+            reasoningEffortOptions,
+          }
+        : {}),
+      ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
+    });
+  }
+
+  return models;
 }

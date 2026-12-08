@@ -265,17 +265,38 @@ export interface HarnessAvailability {
   diagnostics: Record<string, string>;
 }
 
+export interface ReasoningEffortOption {
+  id: string;
+  name?: string;
+  description?: string;
+}
+
 export interface HarnessModelInfo {
   id: string;
   name: string;
+  provider?: string;
+  description?: string;
+  isDefault?: boolean;
   reasoningEfforts?: string[];
+  reasoningEffortOptions?: ReasoningEffortOption[];
+  defaultReasoningEffort?: string;
+}
+
+export interface HarnessModelCatalog {
+  harness: HarnessId;
+  models: HarnessModelInfo[];
+  defaultModelId?: string;
+  defaultReasoningEffort?: string;
+  source: 'live' | 'fallback';
+  warning?: string;
 }
 
 export interface HarnessAdapter {
   readonly id: HarnessId;
   readonly capabilities: HarnessCapabilities;
   probeAvailability(): Promise<HarnessAvailability>;
-  listModels(): Promise<HarnessModelInfo[]>;
+  listModels(options?: { forceRefresh?: boolean }): Promise<HarnessModelInfo[]>;
+  getModelCatalog?(options?: { forceRefresh?: boolean }): Promise<HarnessModelCatalog>;
   openSession(spec: HarnessLaunchSpec, sink: NormalizedEventSink): Promise<HarnessSession>;
   forkSession?(
     sourceHandle: string,
