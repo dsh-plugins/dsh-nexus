@@ -14,6 +14,7 @@ import type {
   DshAgentLike,
   DshAgentOptions,
   DshApprovalServiceLike,
+  DshCreateScopeFn,
   DshPermissionPresetsServiceLike,
   DshSandboxPolicyServiceLike,
   DshSessionLike,
@@ -21,6 +22,12 @@ import type {
   DshUserQuestionsServiceLike,
   HostCordisContext,
 } from './dsh-types.js';
+
+export interface ExternalAgentScopeBase {
+  readonly parentCtx: HostCordisContext;
+  readonly createScope?: DshCreateScopeFn;
+  disposeBase(): Promise<void>;
+}
 
 interface QueuedPromptItem {
   prompt: NormalizedPrompt;
@@ -174,6 +181,7 @@ export class ExternalHarnessAgent implements DshAgentLike, PeerRuntimeHost {
   private openingPromise?: Promise<HarnessSession>;
   private driverPromise: Promise<void> = Promise.resolve();
   private disposed = false;
+  private disposeScope?: () => Promise<void>;
 
   constructor(
     private readonly hostCtx: HostCordisContext,
@@ -189,11 +197,29 @@ export class ExternalHarnessAgent implements DshAgentLike, PeerRuntimeHost {
       warn: (msg) => console.warn(`[dsh-nexus][external-agent] ${msg}`),
       error: (msg, err) => console.error(`[dsh-nexus][external-agent] ${msg}`, err),
     },
+    scopeBase?: ExternalAgentScopeBase,
   ) {
     this.id = session.id;
     this.session = session;
     this.options = agentOptions;
-    this.ctx = hostCtx.extend ? hostCtx.extend({ agent: this }) : hostCtx;
+    if (scopeBase?.createScope) {
+      const scope = scopeBase.createScope(scopeBase.parentCtx, this);
+      this.ctx = scope.ctx;
+      this.disposeScope = async () => {
+        try {
+          await scope.dispose();
+        } finally {
+          await scopeBase.disposeBase();
+        }
+      };
+    } else if (scopeBase) {
+      this.ctx = scopeBase.parentCtx.extend
+        ? scopeBase.parentCtx.extend({ agent: this })
+        : scopeBase.parentCtx;
+      this.disposeScope = () => scopeBase.disposeBase();
+    } else {
+      this.ctx = hostCtx.extend ? hostCtx.extend({ agent: this }) : hostCtx;
+    }
 
     const existingEvents = getSessionEvents(session);
     const lastTurn = existingEvents.findLast((e) => e.type === 'turn/start')?.data?.turn;
@@ -376,6 +402,13 @@ export class ExternalHarnessAgent implements DshAgentLike, PeerRuntimeHost {
     this.nativeSession = undefined;
     this.translator.closeAbruptly({ kind: 'aborted', reason: { kind: 'disposed' } });
     await this.flushSession();
+    const disposeScope = this.disposeScope;
+    this.disposeScope = undefined;
+    if (disposeScope) {
+      await disposeScope().catch((err) => {
+        this.log.warn(`[${this.peer.alias}] 释放 Agent Scope 失败: ${String(err)}`);
+      });
+    }
   }
 
   private kickDriver(): void {

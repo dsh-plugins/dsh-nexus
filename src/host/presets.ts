@@ -1,142 +1,115 @@
-import { access, copyFile, mkdir, rm, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { access, rm } from 'node:fs/promises';
+import { join } from 'node:path';
 import type { HostAPI } from '@dsh-plugin/dsh-loader';
-import type { DshAgentPresetsServiceLike } from './dsh-types.js';
+import type { DshAgentPresetsServiceLike, HostCordisContext } from './dsh-types.js';
 
-const PRESET_IDS = ['nexus-dsh', 'nexus-codex', 'nexus-agy', 'nexus-claude'] as const;
+const LEGACY_NEXUS_PRESET_IDS = ['nexus-dsh', 'nexus-codex', 'nexus-agy', 'nexus-claude'] as const;
+const LEGACY_NEXUS_PRESET_SET = new Set<string>(LEGACY_NEXUS_PRESET_IDS);
 const MANAGED_MARKER = '.dsh-nexus-managed';
 
+function isPresetNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') {
+    return /Unknown agent preset|agent-preset\/not-found/i.test(String(err));
+  }
+  const rec = err as { code?: unknown; cause?: unknown };
+  if (rec.code === 'agent-preset/not-found') return true;
+  if (rec.cause && typeof rec.cause === 'object' && (rec.cause as { code?: unknown }).code === 'agent-preset/not-found') {
+    return true;
+  }
+  return /Unknown agent preset|agent-preset\/not-found/i.test(String(err));
+}
+
 /**
- * 兼容双代 DSH 预设机制：
- * - 若宿主 `agentPresets` 存在 `register()`（DSH 0.2.2+），走运行时编程注册；
- * - 否则（DSH 0.1.x 目录扫描模式），把包内随附的 `presets/nexus-*` 同步安装到 `$DSH_HOME/.agent-presets/`
- *   并附上受管标记文件；卸载时仅删除带受管标记的目录，绝不覆盖用户自定义预设。
+ * 清理旧版受管 `nexus-*` 预设目录并安装兼容回退补丁，不再向 DSH 顶部「模式选择」下拉菜单注入任何条目：
+ * - DSH 顶部「模式选择」控制原生 `ReactLoopAgent` 的工具组合/执行模式（如标准模式、PTC 模式）；
+ * - 外部 Agent Harness（Codex / Claude Code / Antigravity）在「Nexus 协同」工作区中创建与切换，避免与原生模式混淆或冲突；
+ * - 若本地历史会话记录了旧版 `nexus-dsh` / `nexus-codex` / `nexus-agy` / `nexus-claude` preset，
+ *   对 `agentPresets.resolve` 与 `mount` 提供兼容回退，在未找到旧 preset 时自动回落至 DSH 当前默认模式。
  */
 export async function registerNexusPresets(
   loader: HostAPI,
   dshHome: string,
   log: { warn(msg: string): void; error(msg: string, err?: unknown): void },
+  ownerCtx?: HostCordisContext,
 ): Promise<() => Promise<void>> {
-  const presets = loader.services.get('agentPresets') as DshAgentPresetsServiceLike | undefined;
-
-  if (presets && typeof presets.register === 'function') {
-    const disposers: Array<() => Promise<void>> = [];
-    const definitions = [
-      {
-        id: 'nexus-dsh',
-        name: 'Nexus · DeepSeek 原生',
-        description: '完整 DSH 编码工具集，禁用原生 subagent/workflow/ralph，统一接入 nexus_* 协同总线。',
-        order: 50,
-        plugins: [
-          {
-            id: 'persona',
-            name: '@deepseek-ai/dsh-persona',
-            config: {
-              prefix: 'You are a peer agent in a dsh-nexus mesh powered by {{model}}. Built-in subagent/workflow/ralph tools are disabled. Use nexus_* tools for peer collaboration and acquire a file lease via nexus_board(acquire_lock) before modifying any file.',
-            },
-          },
-          { id: 'agent-instructions', name: '@deepseek-ai/dsh-agent-instructions', config: { maxBytes: 65536 } },
-          { id: 'tool-bash', name: '@deepseek-ai/dsh-tool-bash', disabled: process.platform === 'win32' },
-          { id: 'tool-pwsh', name: '@deepseek-ai/dsh-tool-pwsh', disabled: process.platform !== 'win32' },
-          { id: 'tool-fs', name: '@deepseek-ai/dsh-tool-fs' },
-          { id: 'tool-fs-search', name: '@deepseek-ai/dsh-tool-fs-search', config: { sampleOverCapGlobResults: false } },
-          { id: 'tool-jobs', name: '@deepseek-ai/dsh-tool-jobs' },
-          { id: 'skill-filesystem', name: '@deepseek-ai/dsh-skill-filesystem' },
-          { id: 'tool-skill', name: '@deepseek-ai/dsh-tool-skill' },
-          { id: 'tool-goal', name: '@deepseek-ai/dsh-tool-goal' },
-          { id: 'tool-ask-user', name: '@deepseek-ai/dsh-tool-ask-user' },
-          { id: 'tool-todo', name: '@deepseek-ai/dsh-tool-todo', config: { allowParallelInProgress: true } },
-          { id: 'tool-web', name: '@deepseek-ai/dsh-tool-web', config: { fetch: false, searchTimeoutMs: 60000 } },
-        ],
-      },
-      {
-        id: 'nexus-codex',
-        name: 'Nexus · Codex 原生',
-        description: '通过 codex app-server --stdio 驱动 OpenAI Codex，禁用原生 spawn_agent，接入 dsh-nexus 总线。',
-        order: 51,
-        plugins: [
-          {
-            id: 'persona',
-            name: '@deepseek-ai/dsh-persona',
-            config: { prefix: 'External Codex peer agent managed by @dsh-plugin/dsh-nexus.' },
-          },
-        ],
-      },
-      {
-        id: 'nexus-agy',
-        name: 'Nexus · Antigravity 原生',
-        description: '通过 agy acp 驱动 Google Antigravity，Hook + ACP 双层拦截原生 subagent，接入 dsh-nexus 总线。',
-        order: 52,
-        plugins: [
-          {
-            id: 'persona',
-            name: '@deepseek-ai/dsh-persona',
-            config: { prefix: 'External Antigravity peer agent managed by @dsh-plugin/dsh-nexus.' },
-          },
-        ],
-      },
-      {
-        id: 'nexus-claude',
-        name: 'Nexus · Claude Code 原生',
-        description: '复用本机 Claude Code CLI (stream-json stdio)，disallowedTools + can_use_tool 双层拦截原生子代理。',
-        order: 53,
-        plugins: [
-          {
-            id: 'persona',
-            name: '@deepseek-ai/dsh-persona',
-            config: { prefix: 'External Claude Code peer agent managed by @dsh-plugin/dsh-nexus.' },
-          },
-        ],
-      },
-    ];
-
-    const existing = new Set((await presets.list()).map((r) => r.id));
-    for (const def of definitions) {
-      if (existing.has(def.id)) continue;
-      const dispose = await presets.register(def);
-      disposers.push(dispose);
+  const userPresetsRoot = join(dshHome, '.agent-presets');
+  for (const id of LEGACY_NEXUS_PRESET_IDS) {
+    const dir = join(userPresetsRoot, id);
+    if (await pathExists(join(dir, MANAGED_MARKER))) {
+      await rm(dir, { recursive: true, force: true }).catch((err) => {
+        log.warn(`清理旧版受管预设目录 ${dir} 失败: ${String(err)}`);
+      });
     }
-
-    return async () => {
-      for (const dispose of disposers) {
-        await dispose().catch((err) => log.warn(`注销 Nexus 预设失败: ${String(err)}`));
-      }
-    };
   }
 
-  // 目录扫描模式：同步包内 presets/nexus-* 至 $DSH_HOME/.agent-presets/
-  const packageRoot = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
-  const sourcePresetsRoot = join(packageRoot, 'presets');
-  const userPresetsRoot = join(dshHome, '.agent-presets');
-  await mkdir(userPresetsRoot, { recursive: true });
+  const disposers: Array<() => void> = [];
+  const presets = loader.services.get('agentPresets') as DshAgentPresetsServiceLike | undefined;
+  if (presets && typeof loader.patch?.method === 'function') {
+    const rawPresets = (
+      (presets as unknown as Record<symbol, unknown>)[Symbol.for('cordis.original')] ?? presets
+    ) as DshAgentPresetsServiceLike;
 
-  const installedDirs: string[] = [];
-  for (const id of PRESET_IDS) {
-    const srcDir = join(sourcePresetsRoot, id);
-    const dstDir = join(userPresetsRoot, id);
-    const markerPath = join(dstDir, MANAGED_MARKER);
-
-    const exists = await pathExists(dstDir);
-    const isManaged = await pathExists(markerPath);
-    if (exists && !isManaged) {
-      // 用户手工创建过同名预设，不越权覆盖。
-      continue;
+    if (typeof rawPresets.resolve === 'function') {
+      const resolveHandle = loader.patch.method(
+        rawPresets as unknown as {
+          resolve: (id?: string) => Promise<{ id: string; name?: string; broken?: string }>;
+        },
+        'resolve',
+        (original) => {
+          return async function (this: unknown, id?: string) {
+            if (typeof id === 'string' && LEGACY_NEXUS_PRESET_SET.has(id)) {
+              try {
+                return await original.call(this, id);
+              } catch (err) {
+                if (!isPresetNotFoundError(err)) throw err;
+                return await original.call(this, undefined);
+              }
+            }
+            return original.call(this, id);
+          };
+        },
+        {
+          id: '@dsh-plugin/dsh-nexus:legacy-preset-resolve',
+          ...(ownerCtx ? { owner: ownerCtx } : {}),
+        },
+      );
+      disposers.push(() => resolveHandle.dispose());
     }
 
-    await mkdir(dstDir, { recursive: true });
-    await copyFile(join(srcDir, 'agent.cordis.yml'), join(dstDir, 'agent.cordis.yml'));
-    await copyFile(join(srcDir, 'preset.yml'), join(dstDir, 'preset.yml'));
-    await writeFile(markerPath, 'managed by @dsh-plugin/dsh-nexus\n', 'utf8');
-    installedDirs.push(dstDir);
+    if (typeof rawPresets.mount === 'function') {
+      const mountHandle = loader.patch.method(
+        rawPresets as unknown as {
+          mount: (agentCtx: HostCordisContext, id?: string) => Promise<unknown>;
+        },
+        'mount',
+        (original) => {
+          return async function (this: unknown, agentCtx: HostCordisContext, id?: string) {
+            if (typeof id === 'string' && LEGACY_NEXUS_PRESET_SET.has(id)) {
+              try {
+                return await original.call(this, agentCtx, id);
+              } catch (err) {
+                if (!isPresetNotFoundError(err)) throw err;
+                return await original.call(this, agentCtx, undefined);
+              }
+            }
+            return original.call(this, agentCtx, id);
+          };
+        },
+        {
+          id: '@dsh-plugin/dsh-nexus:legacy-preset-mount',
+          ...(ownerCtx ? { owner: ownerCtx } : {}),
+        },
+      );
+      disposers.push(() => mountHandle.dispose());
+    }
   }
 
   return async () => {
-    for (const dir of installedDirs) {
-      if (await pathExists(join(dir, MANAGED_MARKER))) {
-        await rm(dir, { recursive: true, force: true }).catch((err) => {
-          log.warn(`清理受管预设目录 ${dir} 失败: ${String(err)}`);
-        });
+    for (const dispose of [...disposers].reverse()) {
+      try {
+        dispose();
+      } catch (err) {
+        log.warn(`卸载旧版 Nexus 预设兼容补丁失败: ${String(err)}`);
       }
     }
   };

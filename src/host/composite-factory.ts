@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { resolve } from 'node:path';
+import { readFileSync, realpathSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { dirname, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import type { HostAPI } from '@dsh-plugin/dsh-loader';
 import type { NexusCoordinator, PeerRuntimeHost } from '../core/coordinator.js';
 import type { SessionEventLike } from '../protocol/messages.js';
 import {
-  NEXUS_PRESET_IDS,
   PRESET_TO_HARNESS,
   type HarnessAdapter,
   type HarnessId,
@@ -18,18 +20,34 @@ import type {
   DshAgentLike,
   DshAgentPresetsServiceLike,
   DshAgentRegistryLike,
+  DshCreateScopeFn,
   DshSessionDataLike,
   DshSessionDataServiceLike,
   DshSessionPersistenceLike,
   DshSessionStoreLike,
   DshStoredSessionHandle,
   HostCordisContext,
+  HostCordisFiberLike,
 } from './dsh-types.js';
-import { ExternalHarnessAgent, getSessionEvents } from './external-agent.js';
+import {
+  ExternalHarnessAgent,
+  type ExternalAgentScopeBase,
+  getSessionEvents,
+} from './external-agent.js';
 
 interface BoxedAgentFactory {
   target: DshAgentFactoryLike;
 }
+
+const AGENT_SCOPE_SERVICES = [
+  'agents',
+  'sessions',
+  'tools',
+  'systemPrompt',
+  'llm',
+  'sessionProjections',
+  'sessionData',
+] as const;
 
 function isBoxedAgentFactory(value: unknown): value is BoxedAgentFactory {
   return Boolean(
@@ -40,12 +58,147 @@ function isBoxedAgentFactory(value: unknown): value is BoxedAgentFactory {
   );
 }
 
+async function loadDshScopeCreateFn(
+  ctx: HostCordisContext,
+  loader: HostAPI,
+): Promise<DshCreateScopeFn | undefined> {
+  const scopePkg = '@deepseek-ai/dsh-scope';
+  const agentPkg = '@deepseek-ai/dsh-agent';
+
+  const cordisLoader = (
+    (typeof ctx.get === 'function' ? ctx.get('loader') : undefined)
+    ?? loader.services.get('loader')
+  ) as { import?(specifier: string): Promise<Record<string, unknown>> } | undefined;
+
+  if (typeof cordisLoader?.import === 'function') {
+    try {
+      const mod = await cordisLoader.import(scopePkg);
+      if (typeof mod?.createScope === 'function') {
+        return mod.createScope as DshCreateScopeFn;
+      }
+    } catch {
+      // 继续尝试从当前运行的 @deepseek-ai/dsh 包解析。
+    }
+  }
+
+  const entryArg = process.argv[1];
+  if (entryArg) {
+    try {
+      let dir = dirname(realpathSync(entryArg));
+      for (let i = 0; i < 5; i += 1) {
+        const manifestPath = join(dir, 'package.json');
+        try {
+          const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { name?: string };
+          if (manifest.name === '@deepseek-ai/dsh') {
+            const req = createRequire(manifestPath);
+            let resolved: string | undefined;
+            try {
+              resolved = req.resolve(scopePkg);
+            } catch {
+              try {
+                const agentEntry = req.resolve(agentPkg);
+                resolved = createRequire(agentEntry).resolve(scopePkg);
+              } catch {
+                resolved = undefined;
+              }
+            }
+            if (resolved) {
+              const mod = (await import(pathToFileURL(resolved).href)) as { createScope?: unknown };
+              if (typeof mod?.createScope === 'function') {
+                return mod.createScope as DshCreateScopeFn;
+              }
+            }
+            break;
+          }
+        } catch {
+          // 当前目录不含 @deepseek-ai/dsh manifest，继续向上探测。
+        }
+        const parent = dirname(dir);
+        if (parent === dir) break;
+        dir = parent;
+      }
+    } catch {
+      // 忽略 argv 路径解析异常，继续回退到默认动态导入。
+    }
+  }
+
+  try {
+    const mod = (await import(scopePkg)) as { createScope?: unknown };
+    if (typeof mod?.createScope === 'function') {
+      return mod.createScope as DshCreateScopeFn;
+    }
+  } catch {
+    // 非 DSH 或无 dsh-scope 环境时回退为 extend 模式。
+  }
+
+  return undefined;
+}
+
+async function prepareExternalAgentScopeBase(
+  ctx: HostCordisContext,
+  loader: HostAPI,
+  getCreateScope: () => Promise<DshCreateScopeFn | undefined>,
+): Promise<ExternalAgentScopeBase> {
+  const presentDeps = AGENT_SCOPE_SERVICES.filter(
+    (name) => (typeof ctx.get === 'function' ? ctx.get(name) : undefined) !== undefined
+      || loader.services.get(name) !== undefined,
+  );
+
+  const mountInjectorFiber = async (deps: readonly string[]): Promise<HostCordisFiberLike | undefined> => {
+    if (deps.length === 0 || typeof ctx.plugin !== 'function') {
+      return undefined;
+    }
+    let activated = false;
+    try {
+      const fiber = ctx.plugin({
+        name: 'dsh-nexus:agent-scope-base',
+        inject: [...deps],
+        apply: () => {
+          activated = true;
+        },
+      });
+      const settled = typeof fiber?.await === 'function' ? await fiber.await() : await Promise.resolve(fiber);
+      if (activated && settled?.ctx) {
+        return settled;
+      }
+      await Promise.resolve(settled?.dispose?.()).catch(() => {});
+    } catch {
+      // 若某个服务在该 DSH 版本或当前作用域不可用，交由调用方逐项探测可用集合。
+    }
+    return undefined;
+  };
+
+  let injectorFiber = await mountInjectorFiber(presentDeps);
+  if (!injectorFiber && presentDeps.length > 1) {
+    const verifiedDeps: string[] = [];
+    for (const dep of presentDeps) {
+      const probe = await mountInjectorFiber([dep]);
+      if (probe) {
+        verifiedDeps.push(dep);
+        await Promise.resolve(probe.dispose?.()).catch(() => {});
+      }
+    }
+    if (verifiedDeps.length > 0) {
+      injectorFiber = await mountInjectorFiber(verifiedDeps);
+    }
+  }
+
+  const createScope = await getCreateScope();
+  return {
+    parentCtx: injectorFiber?.ctx ?? ctx,
+    ...(createScope ? { createScope } : {}),
+    disposeBase: async () => {
+      await Promise.resolve(injectorFiber?.dispose?.());
+    },
+  };
+}
+
 /**
  * 装饰 `AgentRegistry` 的工厂实现（`CompositeAgentFactory`）：
  * - 全部宿主服务通过 `loader.services.get(...)` 获取，避免触犯 Cordis 严格注入检查；
  * - 兼容 `@deepseek-ai/dsh-agent@0.2.2+` 的 `factory = { target }` 盒装结构及裸工厂结构；
- * - 若会话预设为 `nexus-codex` / `nexus-agy` / `nexus-claude` 或已注册为外部 Harness Peer，
- *   构造并发布 `ExternalHarnessAgent`（严格遵守 `prepare -> enter -> announce -> setup -> agents.enter -> agents.announce`）；
+ * - 若会话预设为历史遗留 `nexus-codex` / `nexus-agy` / `nexus-claude` 或已注册为外部 Harness Peer，
+ *   构造并发布带真实作用域与服务注入的 `ExternalHarnessAgent`；
  * - 订阅 `agent/status` 全局事件同步 `dsh-native` 节点状态；
  * - 卸载插件时通过 `loader.patch.method` 自动恢复原工厂与事件监听。
  */
@@ -62,6 +215,10 @@ export function installCompositeAgentFactory(params: {
   if (!agents || !sessions) {
     throw new Error('dsh-nexus 需要宿主已挂载 agents 与 sessions 服务。');
   }
+
+  let dshScopePromise: Promise<DshCreateScopeFn | undefined> | undefined;
+  const getCreateScope = (): Promise<DshCreateScopeFn | undefined> =>
+    (dshScopePromise ??= loadDshScopeCreateFn(ctx, loader));
 
   let baseFactory: DshAgentFactoryLike | undefined;
   let wasBoxedFactory = false;
@@ -115,6 +272,8 @@ export function installCompositeAgentFactory(params: {
 
     let detachSession: (() => void) | undefined;
     let detachAgent: (() => void) | undefined;
+    let scopeBase: ExternalAgentScopeBase | undefined;
+    let agent: ExternalHarnessAgent | undefined;
     try {
       // DSH 0.2.3+ Persistence Invariant: seed/resume markers buffered prior to entry must flush BEFORE sessions.enter();
       // once entered, live session/event listeners write to the same handle, so flushing post-entry would double-append.
@@ -140,7 +299,8 @@ export function installCompositeAgentFactory(params: {
           ? bound.nexus.peers.find((p) => p.peerId === bound.peer.forkedFromPeerId)?.nativeHandle
           : undefined;
 
-      const agent = new ExternalHarnessAgent(
+      scopeBase = await prepareExternalAgentScopeBase(ctx, loader, getCreateScope);
+      agent = new ExternalHarnessAgent(
         ctx,
         loader,
         coordinator,
@@ -151,6 +311,7 @@ export function installCompositeAgentFactory(params: {
         (options.agentOptions as Record<string, unknown> | undefined) ?? {},
         sourceHandle,
         log,
+        scopeBase,
       );
 
       detachSession = sessions.enter(session);
@@ -171,12 +332,13 @@ export function installCompositeAgentFactory(params: {
       }
       coordinator.registerLiveHost(bound.nexus, bound.peer, agent);
 
+      const createdAgent = agent;
       return {
-        agent,
+        agent: createdAgent,
         dispose: async () => {
           managedHandles.delete(sessionId);
           coordinator.unregisterLiveHost(sessionId);
-          await agent.dispose();
+          await createdAgent.dispose();
           await data.close().catch((err) => {
             log.warn(`关闭持久化数据句柄 ${sessionId} 失败: ${String(err)}`);
           });
@@ -185,6 +347,11 @@ export function installCompositeAgentFactory(params: {
         },
       };
     } catch (error) {
+      if (agent) {
+        await agent.dispose().catch(() => {});
+      } else if (scopeBase) {
+        await scopeBase.disposeBase().catch(() => {});
+      }
       detachAgent?.();
       detachSession?.();
       await data.close().catch(() => {});
@@ -256,6 +423,8 @@ export function installCompositeAgentFactory(params: {
 
       let detachSession: (() => void) | undefined;
       let detachAgent: (() => void) | undefined;
+      let scopeBase: ExternalAgentScopeBase | undefined;
+      let agent: ExternalHarnessAgent | undefined;
       try {
         const cwd = meta.cwd as string;
         const bound =
@@ -273,7 +442,8 @@ export function installCompositeAgentFactory(params: {
           ? bound.nexus.peers.find((p) => p.peerId === bound.peer.forkedFromPeerId)?.nativeHandle
           : undefined;
 
-        const agent = new ExternalHarnessAgent(
+        scopeBase = await prepareExternalAgentScopeBase(ctx, loader, getCreateScope);
+        agent = new ExternalHarnessAgent(
           ctx,
           loader,
           coordinator,
@@ -284,6 +454,7 @@ export function installCompositeAgentFactory(params: {
           (options.agentOptions as Record<string, unknown> | undefined) ?? {},
           bound.peer.forkMode === 'native' ? sourceHandle : undefined,
           log,
+          scopeBase,
         );
 
         detachSession = sessions.enter(session);
@@ -303,12 +474,13 @@ export function installCompositeAgentFactory(params: {
         }
         coordinator.registerLiveHost(bound.nexus, bound.peer, agent);
 
+        const createdAgent = agent;
         return {
-          agent,
+          agent: createdAgent,
           dispose: async () => {
             managedHandles.delete(sessionId);
             coordinator.unregisterLiveHost(sessionId);
-            await agent.dispose();
+            await createdAgent.dispose();
             await storedHandle?.close().catch((err) => {
               log.warn(`关闭持久化句柄 ${sessionId} 失败: ${String(err)}`);
             });
@@ -317,6 +489,11 @@ export function installCompositeAgentFactory(params: {
           },
         };
       } catch (error) {
+        if (agent) {
+          await agent.dispose().catch(() => {});
+        } else if (scopeBase) {
+          await scopeBase.disposeBase().catch(() => {});
+        }
         detachAgent?.();
         detachSession?.();
         await storedHandle?.close().catch(() => {});
@@ -379,6 +556,8 @@ export function installCompositeAgentFactory(params: {
 
         let detachSession: (() => void) | undefined;
         let detachAgent: (() => void) | undefined;
+        let scopeBase: ExternalAgentScopeBase | undefined;
+        let agent: ExternalHarnessAgent | undefined;
         try {
           session = sessions.prepare(resumeSessionId, {
             seed: coldEvents,
@@ -398,7 +577,8 @@ export function installCompositeAgentFactory(params: {
                   cwd: session.header.cwd ?? process.cwd(),
                 });
 
-          const agent = new ExternalHarnessAgent(
+          scopeBase = await prepareExternalAgentScopeBase(ctx, loader, getCreateScope);
+          agent = new ExternalHarnessAgent(
             ctx,
             loader,
             coordinator,
@@ -409,6 +589,7 @@ export function installCompositeAgentFactory(params: {
             (options.agentOptions as Record<string, unknown> | undefined) ?? {},
             undefined,
             log,
+            scopeBase,
           );
 
           detachSession = sessions.enter(session);
@@ -428,12 +609,13 @@ export function installCompositeAgentFactory(params: {
           }
           coordinator.registerLiveHost(bound.nexus, bound.peer, agent);
 
+          const createdAgent = agent;
           return {
-            agent,
+            agent: createdAgent,
             dispose: async () => {
               managedHandles.delete(resumeSessionId);
               coordinator.unregisterLiveHost(resumeSessionId);
-              await agent.dispose();
+              await createdAgent.dispose();
               await handle.close().catch((err) => {
                 log.warn(`关闭恢复持久化句柄 ${resumeSessionId} 失败: ${String(err)}`);
               });
@@ -442,6 +624,11 @@ export function installCompositeAgentFactory(params: {
             },
           };
         } catch (error) {
+          if (agent) {
+            await agent.dispose().catch(() => {});
+          } else if (scopeBase) {
+            await scopeBase.disposeBase().catch(() => {});
+          }
           detachAgent?.();
           detachSession?.();
           await handle.close().catch(() => {});
@@ -462,33 +649,37 @@ export function installCompositeAgentFactory(params: {
         return baseFactory.resume(ownerCtx, options);
       }
 
-      const adapter = adapters.get(ext.harness)!;
-      const bound =
-        ext.nexus && ext.peer
-          ? { nexus: ext.nexus, peer: ext.peer }
-          : await coordinator.ensureSessionBoundToNexus({
-              sessionId: resumeSessionId,
-              alias: `${ext.harness}-${resumeSessionId.slice(-4)}`,
-              harness: ext.harness,
-              cwd: prep.session.header.cwd ?? process.cwd(),
-            });
-
-      const agent = new ExternalHarnessAgent(
-        ctx,
-        loader,
-        coordinator,
-        adapter,
-        bound.nexus,
-        bound.peer,
-        prep.session,
-        (options.agentOptions as Record<string, unknown> | undefined) ?? {},
-        undefined,
-        log,
-      );
-
       let detachSession: (() => void) | undefined;
       let detachAgent: (() => void) | undefined;
+      let scopeBase: ExternalAgentScopeBase | undefined;
+      let agent: ExternalHarnessAgent | undefined;
       try {
+        const adapter = adapters.get(ext.harness)!;
+        const bound =
+          ext.nexus && ext.peer
+            ? { nexus: ext.nexus, peer: ext.peer }
+            : await coordinator.ensureSessionBoundToNexus({
+                sessionId: resumeSessionId,
+                alias: `${ext.harness}-${resumeSessionId.slice(-4)}`,
+                harness: ext.harness,
+                cwd: prep.session.header.cwd ?? process.cwd(),
+              });
+
+        scopeBase = await prepareExternalAgentScopeBase(ctx, loader, getCreateScope);
+        agent = new ExternalHarnessAgent(
+          ctx,
+          loader,
+          coordinator,
+          adapter,
+          bound.nexus,
+          bound.peer,
+          prep.session,
+          (options.agentOptions as Record<string, unknown> | undefined) ?? {},
+          undefined,
+          log,
+          scopeBase,
+        );
+
         detachSession = sessions.enter(prep.session);
         sessions.announce(prep.session);
         if (typeof options.setup === 'function') {
@@ -505,17 +696,23 @@ export function installCompositeAgentFactory(params: {
         coordinator.registerLiveHost(bound.nexus, bound.peer, agent);
         prep[Symbol.dispose]();
 
+        const createdAgent = agent;
         return {
-          agent,
+          agent: createdAgent,
           dispose: async () => {
             managedHandles.delete(resumeSessionId);
             coordinator.unregisterLiveHost(resumeSessionId);
-            await agent.dispose();
+            await createdAgent.dispose();
             detachAgent?.();
             detachSession?.();
           },
         };
       } catch (error) {
+        if (agent) {
+          await agent.dispose().catch(() => {});
+        } else if (scopeBase) {
+          await scopeBase.disposeBase().catch(() => {});
+        }
         detachAgent?.();
         detachSession?.();
         prep[Symbol.dispose]();
@@ -587,6 +784,20 @@ export function installCompositeAgentFactory(params: {
     { global: true },
   );
 
+  const resolveDefaultDshPresetId = async (): Promise<string | undefined> => {
+    const presets = loader.services.get('agentPresets') as DshAgentPresetsServiceLike | undefined;
+    if (!presets || typeof presets.resolve !== 'function') return undefined;
+    try {
+      const resolved = await presets.resolve(undefined);
+      if (resolved && typeof resolved.id === 'string' && resolved.id.trim()) {
+        return resolved.id.trim();
+      }
+    } catch {
+      // 宿主尚未配置默认 preset 时安全回退为 undefined。
+    }
+    return undefined;
+  };
+
   const mountPresetSetup = (presetId: string) => async (agentCtx: HostCordisContext) => {
     const presets = loader.services.get('agentPresets') as DshAgentPresetsServiceLike | undefined;
     if (presets?.mount) {
@@ -640,20 +851,21 @@ export function installCompositeAgentFactory(params: {
 
   coordinator.attachHostBridge({
     createPeerSession: async ({ nexus, peer, seedEvents, parentSessionId, seedLength }) => {
-      const presetId = NEXUS_PRESET_IDS[peer.harness];
+      const isNative = peer.harness === 'dsh-native';
+      const defaultPresetId = isNative ? await resolveDefaultDshPresetId() : undefined;
       const hasSeed = Array.isArray(seedEvents) && seedEvents.length > 0;
       const inheritedCount = hasSeed ? (seedLength ?? seedEvents.length) : undefined;
       const handle = await agents.create({
         sessionId: peer.peerId,
         meta: {
           cwd: resolve(nexus.cwd),
-          agentPreset: presetId,
+          ...(isNative && defaultPresetId ? { agentPreset: defaultPresetId } : {}),
           ...(parentSessionId ? { parentSession: parentSessionId } : {}),
           ...(hasSeed ? { isSeeded: true } : {}),
         },
         ...(hasSeed ? { seed: seedEvents, inheritedEventCount: inheritedCount } : {}),
         agentOptions: buildAgentOptions(peer),
-        ...(peer.harness === 'dsh-native' ? { setup: mountPresetSetup(presetId) } : {}),
+        ...(isNative && defaultPresetId ? { setup: mountPresetSetup(defaultPresetId) } : {}),
       });
       return trackAndWrap(peer.peerId, handle);
     },
@@ -663,21 +875,25 @@ export function installCompositeAgentFactory(params: {
       if (existing) {
         return wrapAgentAsPeerHost(existing, managedHandles.get(peer.peerId));
       }
-      const presetId = NEXUS_PRESET_IDS[peer.harness];
+      const isNative = peer.harness === 'dsh-native';
+      const defaultPresetId = isNative ? await resolveDefaultDshPresetId() : undefined;
       try {
         const resumed = await agents.resume({
           resumeSessionId: peer.peerId,
           agentOptions: buildAgentOptions(peer),
-          ...(peer.harness === 'dsh-native' ? { setup: mountPresetSetup(presetId) } : {}),
+          ...(isNative && defaultPresetId ? { setup: mountPresetSetup(defaultPresetId) } : {}),
         });
         return trackAndWrap(peer.peerId, resumed);
       } catch (err) {
         log.warn(`冷恢复节点 ${peer.alias} (${peer.peerId}) 失败，尝试重新创建会话: ${String(err)}`);
         const created = await agents.create({
           sessionId: peer.peerId,
-          meta: { cwd: resolve(nexus.cwd), agentPreset: presetId },
+          meta: {
+            cwd: resolve(nexus.cwd),
+            ...(isNative && defaultPresetId ? { agentPreset: defaultPresetId } : {}),
+          },
           agentOptions: buildAgentOptions(peer),
-          ...(peer.harness === 'dsh-native' ? { setup: mountPresetSetup(presetId) } : {}),
+          ...(isNative && defaultPresetId ? { setup: mountPresetSetup(defaultPresetId) } : {}),
         });
         return trackAndWrap(peer.peerId, created);
       }

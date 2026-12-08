@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
@@ -668,53 +669,106 @@ describe('DSH 0.2.2 AgentFactory 代理、snapshotEvents、persistence.open 与�
     messageBus.dispose();
   });
 
-  it('registerNexusPresets 为 4 个预设提供合法 dsh-persona.prefix 与白名单模板变量', async () => {
-    const registered: Array<{
-      id: string;
-      plugins?: Array<{ id?: string; name?: string; config?: Record<string, unknown> }>;
-    }> = [];
+  it('registerNexusPresets 不污染宿主模式下拉框，清理旧受管目录并为历史 nexus-* 预设提供兼容回退', async () => {
+    const dshHomeDir = join(tmpdir(), `dshn-presets-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+    const managedDir = join(dshHomeDir, '.agent-presets', 'nexus-codex');
+    const userDir = join(dshHomeDir, '.agent-presets', 'nexus-dsh');
+    mkdirSync(managedDir, { recursive: true });
+    mkdirSync(userDir, { recursive: true });
+    writeFileSync(join(managedDir, '.dsh-nexus-managed'), 'managed\n');
+    writeFileSync(join(userDir, 'preset.yml'), 'name: user custom\n');
+
+    let registerCalls = 0;
+    const rawPresets = {
+      list: async () => [{ id: 'standard' }, { id: 'ptc' }],
+      resolve: async (id?: string) => {
+        if (!id || id === 'ptc' || id === 'standard') return { id: id ?? 'ptc', name: id ?? 'PTC 模式' };
+        const err = new Error(`Unknown agent preset: ${id}`) as Error & { code?: string };
+        err.code = 'agent-preset/not-found';
+        throw err;
+      },
+      mount: async (_agentCtx: unknown, id?: string) => {
+        if (!id || id === 'ptc' || id === 'standard') return { id: id ?? 'ptc' };
+        const err = new Error(`Unknown agent preset: ${id}`) as Error & { code?: string };
+        err.code = 'agent-preset/not-found';
+        throw err;
+      },
+      register: async () => {
+        registerCalls += 1;
+        return async () => {};
+      },
+    };
+    const origResolve = rawPresets.resolve;
+    const origMount = rawPresets.mount;
+
     const fakeLoader = {
       services: {
-        get: (key: string) =>
-          key === 'agentPresets'
-            ? {
-                list: async () => [],
-                register: async (def: (typeof registered)[number]) => {
-                  registered.push(def);
-                  return async () => {};
-                },
-              }
-            : undefined,
+        get: (key: string) => (key === 'agentPresets' ? rawPresets : undefined),
+      },
+      patch: {
+        method(target: Record<string, any>, key: string, wrap: (orig: any) => any) {
+          const orig = target[key];
+          const wrapped = wrap(orig);
+          target[key] = wrapped;
+          return {
+            dispose() {
+              if (target[key] === wrapped) target[key] = orig;
+            },
+          };
+        },
       },
     } as unknown as HostAPI;
 
-    const cleanup = await registerNexusPresets(fakeLoader, tmpdir(), { warn: () => {}, error: () => {} });
-    assert.deepEqual(
-      registered.map((r) => r.id),
-      ['nexus-dsh', 'nexus-codex', 'nexus-agy', 'nexus-claude'],
-    );
-    const allowedVars = new Set(['model', 'provider']);
-    for (const def of registered) {
-      const persona = def.plugins?.find((p) => p.name === '@deepseek-ai/dsh-persona');
-      assert.ok(persona, `${def.id} 缺少 dsh-persona`);
-      assert.equal(typeof persona.config?.prefix, 'string');
-      assert.ok((persona.config?.prefix as string).length > 0);
-      assert.equal(persona.config?.text, undefined);
-      const vars = [...(persona.config?.prefix as string).matchAll(/\{\{(\w+)\}\}/g)].map((m) => m[1]);
-      for (const v of vars) {
-        assert.ok(allowedVars.has(v), `${def.id} 包含未注册模板变量 {{${v}}}`);
-      }
+    try {
+      const cleanup = await registerNexusPresets(fakeLoader, dshHomeDir, { warn: () => {}, error: () => {} });
+      assert.equal(registerCalls, 0);
+      assert.equal(existsSync(managedDir), false);
+      assert.equal(existsSync(join(userDir, 'preset.yml')), true);
+
+      assert.deepEqual(await rawPresets.resolve('nexus-codex'), { id: 'ptc', name: 'PTC 模式' });
+      assert.deepEqual(await rawPresets.mount({}, 'nexus-dsh'), { id: 'ptc' });
+      await assert.rejects(() => rawPresets.resolve('unknown-other-preset'), /agent-preset\/not-found|Unknown agent preset/);
+
+      await cleanup();
+      assert.equal(rawPresets.resolve, origResolve);
+      assert.equal(rawPresets.mount, origMount);
+    } finally {
+      rmSync(dshHomeDir, { recursive: true, force: true });
     }
-    await cleanup();
   });
 
-  it('composite-factory 为 dsh-native 注入 agentDefaultModel 且分叉传入 isSeeded 与 inheritedEventCount', async () => {
+  it('composite-factory 为 dsh-native 继承宿主激活默认 preset、注入 agentDefaultModel 且外部节点不传 agentPreset', async () => {
+    const extStubAdapter: HarnessAdapter = {
+      id: 'codex',
+      capabilities: {
+        supportsStreaming: true,
+        supportsReasoningStream: false,
+        supportsNativeTools: false,
+        supportsHttpMcp: true,
+        supportsSteerInTurn: true,
+        supportsSessionResume: true,
+        supportsNativeFork: false,
+        subagentBlockerMode: 'config-override',
+      },
+      probeAvailability: async () => ({ harness: 'codex', available: true }),
+      openSession: async () => ({
+        sessionHandle: 'ext-stub',
+        sendTurn: async () => {},
+        cancelTurn: async () => {},
+        dispose: async () => {},
+      }),
+    };
+
     const { coordinator, messageBus } = createTestCoordinator(
       'dshn-default-model',
-      new Map([['dsh-native', new DshNativeAdapter()]]),
+      new Map<any, HarnessAdapter>([
+        ['dsh-native', new DshNativeAdapter()],
+        ['codex', extStubAdapter],
+      ]),
     );
 
     const capturedCreates: Array<Record<string, unknown>> = [];
+    const mountedPresets: string[] = [];
     const sessionEvents = new Map<string, Array<{ type: string; seq: number; data: Record<string, unknown> }>>();
 
     const makeMockAgent = (id: string) => ({
@@ -749,6 +803,9 @@ describe('DSH 0.2.2 AgentFactory 代理、snapshotEvents、persistence.open 与�
         } else if (!sessionEvents.has(sid)) {
           sessionEvents.set(sid, []);
         }
+        if (typeof opts.setup === 'function') {
+          await opts.setup({} as HostCordisContext);
+        }
         return { agent: makeMockAgent(sid), dispose: async () => {} };
       },
       async resume() {
@@ -765,6 +822,14 @@ describe('DSH 0.2.2 AgentFactory 代理、snapshotEvents、persistence.open 与�
         announce: () => {},
         get: () => undefined,
         list: () => [],
+      },
+      agentPresets: {
+        list: async () => [{ id: 'standard' }, { id: 'ptc' }],
+        resolve: async (id?: string) => ({ id: id ?? 'ptc', name: 'PTC 模式' }),
+        mount: async (_ctx: HostCordisContext, id?: string) => {
+          if (id) mountedPresets.push(id);
+          return { id: id ?? 'ptc' };
+        },
       },
       agentDefaultModel: {
         currentSelection: () => ({
@@ -784,7 +849,10 @@ describe('DSH 0.2.2 AgentFactory 代理、snapshotEvents、persistence.open 与�
       ctx: { on: () => () => {} } as HostCordisContext,
       loader: fakeLoader,
       coordinator,
-      adapters: new Map([['dsh-native', new DshNativeAdapter()]]),
+      adapters: new Map<any, HarnessAdapter>([
+        ['dsh-native', new DshNativeAdapter()],
+        ['codex', extStubAdapter],
+      ]),
       log: { info: () => {}, warn: () => {}, error: () => {} },
     });
 
@@ -798,6 +866,8 @@ describe('DSH 0.2.2 AgentFactory 代理、snapshotEvents、persistence.open 与�
       model: 'test-model',
       reasoningEffort: 'high',
     });
+    assert.equal((capturedCreates[0].meta as Record<string, unknown>).agentPreset, 'ptc');
+    assert.deepEqual(mountedPresets, ['ptc']);
 
     // 显式指定 "provider/model" 覆盖默认值
     await coordinator.spawnPeer(undefined, nexus.id, {
@@ -811,6 +881,7 @@ describe('DSH 0.2.2 AgentFactory 代理、snapshotEvents、persistence.open 与�
       model: 'custom-model',
       reasoningEffort: 'high',
     });
+    assert.equal((capturedCreates[1].meta as Record<string, unknown>).agentPreset, 'ptc');
 
     // 分叉传入 seed + inheritedEventCount + meta.isSeeded，且不含非法 meta.seedLength
     sessionEvents.set(initialPeer.peerId, [
@@ -826,9 +897,20 @@ describe('DSH 0.2.2 AgentFactory 代理、snapshotEvents、persistence.open 与�
     const forkCreate = capturedCreates[2];
     const forkMeta = forkCreate.meta as Record<string, unknown>;
     assert.equal(forkMeta.isSeeded, true);
+    assert.equal(forkMeta.agentPreset, 'ptc');
     assert.equal('seedLength' in forkMeta, false);
     assert.equal(forkCreate.inheritedEventCount, 3);
     assert.equal((forkCreate.seed as unknown[]).length, 3);
+
+    // 外部 Harness Peer 不挂载 DSH agentPreset（避免污染/冲突 DSH 模式）
+    await coordinator.spawnPeer(initialPeer.peerId, nexus.id, {
+      alias: 'ext-codex',
+      harness: 'codex',
+      role: 'reviewer',
+    });
+    const extMeta = capturedCreates[3].meta as Record<string, unknown>;
+    assert.equal('agentPreset' in extMeta, false);
+    assert.equal(capturedCreates[3].setup, undefined);
 
     uninstall();
     await coordinator.dispose();
@@ -2338,6 +2420,395 @@ describe('DSH 0.2.2 AgentFactory 代理、snapshotEvents、persistence.open 与�
       assert.equal(hostApprovalCalls, 1);
 
       await created.dispose();
+    } finally {
+      uninstall();
+      await coordinator.dispose();
+      messageBus.dispose();
+    }
+  });
+
+  it('ExternalHarnessAgent 在严格 Cordis inject + dsh-scope 下支持 tools.restrict / setup 且销毁和异常回滚无纤维泄漏', async () => {
+    const extAdapter: HarnessAdapter = {
+      id: 'codex',
+      capabilities: {
+        supportsStreaming: true,
+        supportsReasoningStream: false,
+        supportsNativeTools: false,
+        supportsHttpMcp: true,
+        supportsSteerInTurn: true,
+        supportsSessionResume: true,
+        supportsNativeFork: false,
+        subagentBlockerMode: 'config-override',
+      },
+      probeAvailability: async () => ({ harness: 'codex', available: true }),
+      openSession: async () => ({
+        sessionHandle: 'ext-strict-scope',
+        sendTurn: async () => {},
+        cancelTurn: async () => {},
+        dispose: async () => {},
+      }),
+    };
+
+    const { coordinator, messageBus } = createTestCoordinator(
+      'dshn-strict-scope',
+      new Map<any, HarnessAdapter>([['codex', extAdapter]]),
+    );
+
+    const kScope = Symbol('dsh.scope');
+    const liveFibers = new Set<{ name: string; disposed: boolean }>();
+    const restrictCalls: Array<{ agentId: string; deny?: string[]; callerScope: unknown }> = [];
+    const setupCalls: Array<{ agentId: string; hasScope: boolean; hasSessions: boolean }> = [];
+    const agentEffectDisposals: string[] = [];
+    let throwOnAnnounce = false;
+
+    const serviceStore: Record<string, unknown> = {};
+
+    interface StrictFiber {
+      name: string;
+      inject: Set<string>;
+      parent?: StrictFiber;
+      cleanups: Array<() => void | Promise<void>>;
+      disposed: boolean;
+      ctx: any;
+      await: () => Promise<any>;
+      dispose: () => Promise<void>;
+    }
+
+    const canAccessService = (fiber: StrictFiber, prop: string): boolean => {
+      let cur: StrictFiber | undefined = fiber;
+      while (cur) {
+        if (cur.inject.has(prop)) return true;
+        cur = cur.parent;
+      }
+      return false;
+    };
+
+    const makeCtx = (fiber: StrictFiber, extra: Record<string | symbol, unknown> = {}): any => {
+      const target: Record<string | symbol, unknown> = {
+        ...extra,
+        fiber: {
+          assertActive() {
+            if (fiber.disposed) throw new Error('INACTIVE_EFFECT');
+          },
+        },
+        get: (name: string) => serviceStore[name],
+        effect: (fn: () => void | (() => void | Promise<void>)) => {
+          const cleanup = fn();
+          if (typeof cleanup === 'function') fiber.cleanups.push(cleanup);
+          return async () => {
+            if (typeof cleanup === 'function') await cleanup();
+          };
+        },
+        extend: (props: Record<string | symbol, unknown>) => makeCtx(fiber, { ...extra, ...props }),
+        emit: () => {},
+        on: () => () => {},
+        plugin: (pluginDef: any) => {
+          const name = typeof pluginDef === 'object' ? pluginDef.name ?? 'anon' : 'fn';
+          const injectArr = Array.isArray(pluginDef?.inject) ? (pluginDef.inject as string[]) : [];
+          const childFiber: StrictFiber = {
+            name,
+            inject: new Set(injectArr),
+            parent: fiber,
+            cleanups: [],
+            disposed: false,
+            ctx: undefined,
+            await: async () => childFiber,
+            dispose: async () => {
+              if (childFiber.disposed) return;
+              childFiber.disposed = true;
+              liveFibers.delete(childFiber);
+              for (const fn of [...childFiber.cleanups].reverse()) {
+                await Promise.resolve(fn());
+              }
+            },
+          };
+          liveFibers.add(childFiber);
+          childFiber.ctx = makeCtx(childFiber, extra);
+          if (typeof pluginDef === 'function') {
+            pluginDef(childFiber.ctx);
+          } else if (typeof pluginDef?.apply === 'function') {
+            pluginDef.apply(childFiber.ctx);
+          }
+          return childFiber;
+        },
+      };
+
+      const proxy: any = new Proxy(target, {
+        get(t, prop, receiver) {
+          if (typeof prop === 'symbol') return Reflect.get(t, prop, receiver);
+          if (Object.hasOwn(t, prop)) return Reflect.get(t, prop, receiver);
+          if (prop in serviceStore) {
+            if (!canAccessService(fiber, prop)) {
+              throw new Error(`cannot get property "${prop}" without inject`);
+            }
+            const val = serviceStore[prop];
+            if (prop === 'tools' && val && typeof val === 'object') {
+              return {
+                ...(val as Record<string, unknown>),
+                restrict: (filter: { deny?: string[] }) => {
+                  const scopeKey = (proxy as Record<symbol, unknown>)[kScope];
+                  if (!scopeKey) {
+                    throw new Error('tools.restrict() requires a scoped context (agent.ctx)');
+                  }
+                  restrictCalls.push({
+                    agentId: String((scopeKey as { id?: string }).id ?? ''),
+                    deny: filter.deny,
+                    callerScope: scopeKey,
+                  });
+                  return () => {};
+                },
+              };
+            }
+            return val;
+          }
+          return undefined;
+        },
+      });
+      return proxy;
+    };
+
+    const sessionsMap = new Map<string, DshSessionLike>();
+    const makeSessionObj = (id: string, preset?: string): DshSessionLike => ({
+      id,
+      seq: 0,
+      header: { id, cwd: '/tmp', ...(preset ? { agentPreset: preset } : {}) },
+      snapshotEvents: () => [],
+      append: () => ({ seq: 0 }),
+    });
+
+    const agentsMap = new Map<string, any>();
+    const rawFactory: DshAgentFactoryLike = {
+      setFactory: () => () => {},
+      createAgent: async () => {
+        throw new Error('native unused');
+      },
+      resume: async () => {
+        throw new Error('native unused');
+      },
+      createFromData: async () => {
+        throw new Error('native unused');
+      },
+    } as unknown as DshAgentFactoryLike;
+
+    const registryTarget: Record<string, any> = {
+      factory: rawFactory,
+      setFactory(f: any) {
+        registryTarget.factory = f;
+        return () => {};
+      },
+      create: async (opts: any) => registryTarget.factory.createAgent(pluginFiber.ctx, opts),
+      resume: async (opts: any) => registryTarget.factory.resume(pluginFiber.ctx, opts),
+      createFromData: async (data: any, opts: any) => registryTarget.factory.createFromData(pluginFiber.ctx, data, opts),
+      enter: (agent: any) => {
+        agentsMap.set(agent.id, agent);
+        return () => {
+          agentsMap.delete(agent.id);
+        };
+      },
+      announce: async (agent: any) => {
+        if (throwOnAnnounce) {
+          throw new Error('boom during agent/created');
+        }
+        // 模拟 @deepseek-ai/dsh-timeline 在 agent/created 中调用 agent.ctx.tools.restrict
+        agent.ctx.tools.restrict({ deny: ['todo_write'] });
+      },
+      get: (id: string) => agentsMap.get(id),
+      list: () => [...agentsMap.values()],
+    };
+
+    const storedMetaById = new Map<string, Record<string, unknown>>();
+    const makeMockData = (id: string, meta?: Record<string, unknown>): DshSessionDataLike => ({
+      header: { id, cwd: '/tmp', ...(meta ?? storedMetaById.get(id) ?? {}) },
+      snapshotEvents: () => [],
+      flush: async () => {},
+      close: async () => {},
+    });
+
+    const sessionDataSvc = {
+      create: async (id: string, meta?: Record<string, unknown>) => {
+        if (meta) storedMetaById.set(id, meta);
+        return makeMockData(id, meta);
+      },
+      open: async (id: string) => makeMockData(id, storedMetaById.get(id) ?? { agentPreset: 'nexus-codex' }),
+    };
+
+    Object.assign(serviceStore, {
+      dshLoader: {},
+      loader: {
+        import: async (specifier: string) => {
+          if (specifier !== '@deepseek-ai/dsh-scope') {
+            throw new Error(`unexpected import ${specifier}`);
+          }
+          return {
+            createScope: (parentCtx: any, key: object) => {
+              const scopeFiber = parentCtx.plugin({ name: 'dsh-scope', inject: [] });
+              return {
+                ctx: scopeFiber.ctx.extend({ [kScope]: key }),
+                dispose: () => scopeFiber.dispose(),
+              };
+            },
+          };
+        },
+      },
+      agents: registryTarget,
+      sessions: {
+        prepare: (dataOrId: any) => {
+          const id = typeof dataOrId === 'string' ? dataOrId : String(dataOrId?.header?.id ?? '');
+          return makeSessionObj(id);
+        },
+        enter: (s: DshSessionLike) => {
+          sessionsMap.set(s.id, s);
+          return () => {
+            sessionsMap.delete(s.id);
+          };
+        },
+        announce: () => {},
+        get: (id: string) => sessionsMap.get(id),
+        list: () => [...sessionsMap.values()],
+      },
+      sessionPersistence: {
+        create: async () => ({ header: { id: 'p', cwd: '/tmp' }, read: async () => ({ events: [] }), close: async () => {} }),
+        prepare: async (id: string) => ({ session: makeSessionObj(id, 'nexus-codex'), [Symbol.dispose]() {} }),
+      },
+      sessionData: sessionDataSvc,
+      tools: { register: () => () => {} },
+      systemPrompt: { section: () => () => {} },
+      llm: {},
+      sessionProjections: { register: () => () => {} },
+      agentPresets: {
+        list: async () => [{ id: 'standard' }],
+        mount: async (agentCtx: any, _id?: string) => {
+          if (!agentCtx[kScope]) {
+            throw new Error('Agent preset binding requires a scoped context');
+          }
+          return { id: 'standard' };
+        },
+      },
+    });
+
+    const pluginFiber: StrictFiber = {
+      name: 'dsh-nexus',
+      inject: new Set(['dshLoader']), // 真实插件仅声明 dshLoader
+      cleanups: [],
+      disposed: false,
+      ctx: undefined,
+      await: async () => pluginFiber,
+      dispose: async () => {},
+    };
+    pluginFiber.ctx = makeCtx(pluginFiber);
+
+    const fakeLoader = {
+      services: { get: (k: string) => serviceStore[k] },
+      patch: {
+        method(target: Record<string, any>, key: string, wrap: (orig: any) => any) {
+          const orig = target[key];
+          const wrapped = wrap(orig);
+          target[key] = wrapped;
+          return {
+            dispose() {
+              if (target[key] === wrapped) target[key] = orig;
+            },
+          };
+        },
+      },
+    } as unknown as HostAPI;
+
+    const uninstall = installCompositeAgentFactory({
+      ctx: pluginFiber.ctx as HostCordisContext,
+      loader: fakeLoader,
+      coordinator,
+      adapters: new Map<any, HarnessAdapter>([['codex', extAdapter]]),
+      log: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+
+    try {
+      const setupCallback = async (agentCtx: any, agent: any) => {
+        await (serviceStore.agentPresets as any).mount(agentCtx, 'standard');
+        // dsh-nexus agent-scope-base 注入 sessions / tools，可直接属性访问而不抛 without inject
+        const hasSessions = Boolean(agentCtx.sessions);
+        assert.doesNotThrow(() => agentCtx.tools);
+        agentCtx.effect(() => () => {
+          agentEffectDisposals.push(agent.id);
+        });
+        setupCalls.push({
+          agentId: agent.id,
+          hasScope: agentCtx[kScope] === agent,
+          hasSessions,
+        });
+      };
+
+      const { nexus, initialPeer } = await coordinator.createNexus({
+        name: 'StrictScopeMesh',
+        cwd: '/tmp',
+        initialPeer: { alias: 'arch-codex', harness: 'codex', role: 'arch' },
+      });
+      const extPeer2 = await coordinator.spawnPeer(initialPeer.peerId, nexus.id, {
+        alias: 'ext-resume',
+        harness: 'codex',
+        role: 'dev',
+      });
+      const extPeer3 = await coordinator.spawnPeer(initialPeer.peerId, nexus.id, {
+        alias: 'ext-from-data',
+        harness: 'codex',
+        role: 'qa',
+      });
+
+      // 先关闭 coordinator 自动创建的实时句柄，显式验证 create / resume / createFromData 三条路径
+      for (const id of [initialPeer.peerId, extPeer2.peerId, extPeer3.peerId]) {
+        // 确保测试 clean
+        assert.equal(agentsMap.has(id), true);
+      }
+
+      // 重新用带 setup 的 factory 接口验证 createAgent (0.2.3 sessionData)、resume、createFromData
+      const hResume = await registryTarget.resume({ resumeSessionId: `${extPeer2.peerId}-resume`, setup: setupCallback });
+      const hFromData = await registryTarget.createFromData(
+        makeMockData(`${extPeer3.peerId}-data`, { agentPreset: 'nexus-codex' }),
+        {
+          mode: 'create',
+          setup: setupCallback,
+        },
+      );
+
+      // 再临时移除 sessionData 验证 legacy create 路径
+      delete serviceStore.sessionData;
+      const hLegacy = await registryTarget.create({
+        sessionId: `${initialPeer.peerId}-legacy`,
+        meta: { cwd: '/tmp', agentPreset: 'nexus-codex' },
+        setup: setupCallback,
+      });
+      serviceStore.sessionData = sessionDataSvc;
+
+      // 此时应共有初始 3 个节点 + 新创建的 3 个测试节点（每个对应 1 个 injector fiber + 1 个 scope fiber）
+      assert.equal(setupCalls.length, 3);
+      assert.ok(setupCalls.every((c) => c.hasScope && c.hasSessions));
+      assert.equal(restrictCalls.length, 6);
+      assert.ok(restrictCalls.every((c) => c.deny?.includes('todo_write') && c.callerScope));
+
+      // 验证 dispose 回收 effect 与 scope/injector fibers
+      await hResume.dispose();
+      await hFromData.dispose();
+      await hLegacy.dispose();
+      assert.deepEqual(agentEffectDisposals.sort(), [
+        `${initialPeer.peerId}-legacy`,
+        `${extPeer2.peerId}-resume`,
+        `${extPeer3.peerId}-data`,
+      ].sort());
+
+      // 清空先前 coordinator 节点后，liveFibers 应彻底归零
+      await coordinator.dispose();
+      assert.equal(liveFibers.size, 0);
+
+      // 验证 announce 异常回滚会清理新创建的 scope 与 injector fiber
+      throwOnAnnounce = true;
+      await assert.rejects(
+        () =>
+          registryTarget.create({
+            sessionId: 'fail-announce-ext',
+            meta: { cwd: '/tmp', agentPreset: 'nexus-codex' },
+          }),
+        /boom during agent\/created/,
+      );
+      assert.equal(liveFibers.size, 0);
     } finally {
       uninstall();
       await coordinator.dispose();

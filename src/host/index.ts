@@ -27,7 +27,11 @@ import {
   type ReasoningEffortOption,
 } from '../protocol/types.js';
 import { installCompositeAgentFactory } from './composite-factory.js';
-import type { DshToolsRegistryLike, HostCordisContext } from './dsh-types.js';
+import type {
+  DshSystemPromptServiceLike,
+  DshToolsRegistryLike,
+  HostCordisContext,
+} from './dsh-types.js';
 import { registerNexusHttp } from './http.js';
 import { registerNexusPresets } from './presets.js';
 import { registerNexusProjection } from './projection.js';
@@ -41,6 +45,28 @@ const WRITE_TOOL_NAMES = new Set([
   'apply_patch',
   'create_file',
 ]);
+
+const DSH_NATIVE_BLOCKED_SUBAGENT_TOOLS = new Set([
+  'subagent',
+  'spawn_agent',
+  'send_message',
+  'wait_agent',
+  'list_agents',
+  'interrupt_agent',
+  'list_subagent_models',
+  'team_task_create',
+  'team_task_list',
+  'team_task_get',
+  'team_task_update',
+]);
+
+function isBlockedDshNativeSubagentTool(toolName: string): boolean {
+  if (toolName.startsWith('nexus_')) return false;
+  return (
+    DSH_NATIVE_BLOCKED_SUBAGENT_TOOLS.has(toolName)
+    || /^(subagent|team_task_|spawn_agent|workflow_|ralph_)/i.test(toolName)
+  );
+}
 
 const DSH_ANNOTATION_KEYS = ['description', 'title', 'default', 'examples'] as const;
 const SCALAR_SCHEMA_TYPES = new Set(['string', 'number', 'integer', 'boolean', 'null']);
@@ -545,6 +571,20 @@ export async function startNexusHost(ctx: HostCordisContext): Promise<void> {
       }
     }
 
+    const checkBlockedSubagentTool = (
+      toolName: string,
+      agentId: string | undefined,
+    ): string | undefined => {
+      if (!agentId || !isBlockedDshNativeSubagentTool(toolName)) {
+        return undefined;
+      }
+      const found = coordinator.findPeerBySessionId(agentId);
+      if (!found || found.peer.harness !== 'dsh-native') {
+        return undefined;
+      }
+      return `工具 "${toolName}" 在 dsh-nexus 协同会话中已禁用。请改用 nexus_* 工具（nexus_spawn_peer / nexus_fork_peer / nexus_send / nexus_wait / nexus_board）与对等节点协作。`;
+    };
+
     const checkWriteToolLease = (
       toolName: string,
       args: Record<string, unknown>,
@@ -575,6 +615,10 @@ export async function startNexusHost(ctx: HostCordisContext): Promise<void> {
 
     if (typeof toolsRegistry?.guard === 'function') {
       const guardDisposer = toolsRegistry.guard((exec) => {
+        const subagentDenial = checkBlockedSubagentTool(exec.name, exec.agent?.id);
+        if (subagentDenial) {
+          return { reason: subagentDenial };
+        }
         const denial = checkWriteToolLease(
           exec.name,
           exec.arguments && typeof exec.arguments === 'object' ? exec.arguments : {},
@@ -586,13 +630,21 @@ export async function startNexusHost(ctx: HostCordisContext): Promise<void> {
     } else {
       const writeGateDisposer = loader.registry.tools.patchAll(
         (def) => {
-          if (!def.name || !WRITE_TOOL_NAMES.has(def.name) || typeof def.execute !== 'function') {
+          if (
+            !def.name
+            || (!WRITE_TOOL_NAMES.has(def.name) && !isBlockedDshNativeSubagentTool(def.name))
+            || typeof def.execute !== 'function'
+          ) {
             return;
           }
           const toolName = def.name;
           const originalExecute = def.execute;
           def.execute = async (args: Record<string, unknown>, exec: unknown) => {
             const agentId = (exec as { agent?: { id?: string } })?.agent?.id;
+            const subagentDenial = checkBlockedSubagentTool(toolName, agentId);
+            if (subagentDenial) {
+              throw new Error(subagentDenial);
+            }
             const denial = checkWriteToolLease(toolName, args, agentId);
             if (denial) {
               throw new Error(denial);
@@ -605,6 +657,23 @@ export async function startNexusHost(ctx: HostCordisContext): Promise<void> {
       cleanups.push(writeGateDisposer);
     }
 
+    const systemPrompt = loader.services.get('systemPrompt') as DshSystemPromptServiceLike | undefined;
+    if (typeof systemPrompt?.section === 'function') {
+      const sectionDisposer = systemPrompt.section({
+        name: 'dsh-nexus:peer-guidance',
+        order: 115,
+        interpolate: false,
+        text: (assembleCtx) => {
+          const sid = assembleCtx?.session?.id ?? assembleCtx?.agent?.id;
+          if (!sid) return '';
+          const found = coordinator.findPeerBySessionId(sid);
+          if (!found || found.peer.harness !== 'dsh-native') return '';
+          return 'You are a peer agent in a dsh-nexus mesh. Built-in subagent/team/workflow tools are disabled. Use nexus_* tools (nexus_list_peers, nexus_spawn_peer, nexus_fork_peer, nexus_send, nexus_wait, nexus_read_peer, nexus_board, nexus_control_peer) for peer collaboration and acquire a file lease via nexus_board(acquire_lock) before modifying any file.';
+        },
+      });
+      cleanups.push(sectionDisposer);
+    }
+
     cleanups.push(
       installCompositeAgentFactory({
         ctx: rootCtx,
@@ -614,7 +683,7 @@ export async function startNexusHost(ctx: HostCordisContext): Promise<void> {
         log,
       }),
     );
-    cleanups.push(await registerNexusPresets(loader, dshHome, log));
+    cleanups.push(await registerNexusPresets(loader, dshHome, log, rootCtx));
     cleanups.push(await registerNexusProjection(loader));
     cleanups.push(registerNexusHttp(loader, coordinator, log));
   } catch (error) {

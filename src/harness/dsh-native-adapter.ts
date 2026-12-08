@@ -17,7 +17,7 @@ const FALLBACK_DSH_MODELS: readonly HarnessModelInfo[] = [
 
 /**
  * DSH 原生（DeepSeek）适配器元数据声明：
- * 实际执行由宿主 `ReactLoopAgent` 与 `nexus-dsh` Preset 驱动，
+ * 实际执行由宿主 `ReactLoopAgent` 与当前 DSH 激活 Preset（如标准/PTC 模式）驱动，
  * 工具直接通过 `ctx.tools` 进程内注入，分叉直接走 `SessionStore` + `completedTurnPrefix`。
  */
 export class DshNativeAdapter implements HarnessAdapter {
@@ -41,7 +41,7 @@ export class DshNativeAdapter implements HarnessAdapter {
     return {
       harness: this.id,
       available: true,
-      diagnostics: { protocol: 'In-Process ReactLoopAgent (nexus-dsh preset)' },
+      diagnostics: { protocol: 'In-Process ReactLoopAgent (DSH active preset)' },
     };
   }
 

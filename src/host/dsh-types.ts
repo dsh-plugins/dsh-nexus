@@ -162,7 +162,35 @@ export interface DshAgentPresetsServiceLike {
     readonly plugins: ReadonlyArray<Record<string, unknown>>;
   }): Promise<() => Promise<void>>;
   list(): Promise<Array<{ id: string; name?: string }>>;
+  resolve?(id?: string): Promise<{ id: string; name?: string; broken?: string }>;
   mount?(agentCtx: HostCordisContext, id?: string): Promise<unknown>;
+  recompose?(agentCtx: HostCordisContext, id: string): Promise<unknown>;
+}
+
+export interface DshSystemPromptServiceLike {
+  section?(definition: {
+    readonly name: string;
+    readonly order: number;
+    readonly text: string | ((context: { session?: DshSessionLike; agent?: DshAgentLike }) => string);
+    readonly interpolate?: boolean;
+  }): () => void;
+}
+
+export interface DshScopeHandle {
+  readonly ctx: HostCordisContext;
+  readonly rawDispose?: () => void | Promise<void>;
+  dispose(): Promise<void>;
+}
+
+export type DshCreateScopeFn = (ctx: HostCordisContext, key: object) => DshScopeHandle;
+
+export interface HostCordisFiberLike {
+  readonly ctx: HostCordisContext;
+  readonly state?: number;
+  readonly committed?: Record<string, unknown>;
+  assertActive?(): void;
+  await?(): Promise<HostCordisFiberLike>;
+  dispose?(): void | Promise<void>;
 }
 
 export interface DshStoredSessionHandle {
@@ -238,8 +266,20 @@ export interface HostCordisContext extends CordisContext {
   readonly sessionPersistence?: DshSessionPersistenceLike;
   readonly sessionProjections?: DshProjectionRegistryLike;
   readonly tools?: DshToolsRegistryLike;
+  readonly systemPrompt?: DshSystemPromptServiceLike;
+  readonly llm?: unknown;
   extend?(props: Record<string, unknown>): HostCordisContext;
   emit?(event: string, ...args: unknown[]): void;
   on?(event: string, listener: (...args: any[]) => void, options?: { global?: boolean }): () => void;
   inject?(deps: readonly string[], callback: (ctx: HostCordisContext) => void | (() => void)): () => void;
+  plugin?(
+    plugin:
+      | ((ctx: HostCordisContext, config?: unknown) => void | Promise<void>)
+      | {
+          name?: string;
+          inject?: readonly string[] | Record<string, unknown>;
+          apply: (ctx: HostCordisContext, config?: unknown) => void | Promise<void>;
+        },
+    config?: unknown,
+  ): HostCordisFiberLike & PromiseLike<HostCordisFiberLike>;
 }
