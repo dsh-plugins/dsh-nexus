@@ -20,6 +20,9 @@ export const AGY_BLOCKED_SUBAGENT_REGEX =
 
 const AGY_WRITE_TOOLS_HINT_REGEX = /\b(write_file|edit_file|replace_file_content|multi_replace_file_content)\b/i;
 
+const NEXUS_MCP_TOOL_NAME_REGEX =
+  /\bnexus_(?:list_peers|spawn_peer|fork_peer|send|wait|read_peer|board|control_peer)\b/;
+
 export interface AgyAcpAdapterOptions {
   processLedger: ProcessLedger;
   managedStateDir: string;
@@ -550,9 +553,7 @@ class AgyAcpSession implements HarnessSession {
     try {
       if (method === 'session/request_permission') {
         const toolCall = asRecord(params.toolCall);
-        const toolTitle = typeof toolCall.title === 'string' ? toolCall.title : '';
-        const toolKind = typeof toolCall.kind === 'string' ? toolCall.kind : '';
-        const toolName = toolTitle || toolKind || 'unknown_tool';
+        const classified = classifyAcpPermissionTool(toolCall);
         const callId = typeof toolCall.toolCallId === 'string' ? toolCall.toolCallId : undefined;
         const optionsRaw = Array.isArray(params.options) ? params.options : [];
         const rejectOpt = optionsRaw.find((o) => {
@@ -563,26 +564,24 @@ class AgyAcpSession implements HarnessSession {
           const k = asRecord(o).kind;
           return k === 'allow_once' || k === 'allow_always';
         });
+        const rejectOptionId = getAcpOptionId(rejectOpt);
 
         // Layer 2: 对原生 subagent 工具在权限回调硬拒签，绝不弹窗放行。
-        if (
-          AGY_BLOCKED_SUBAGENT_REGEX.test(toolName)
-          || toolName.includes('subagent')
-          || toolName === 'swarm'
-          || toolName === 'run_workflow'
-        ) {
-          await this.sink.reportSubagentViolation?.(toolName);
+        if (classified.isBlockedSubagent) {
+          await this.sink.reportSubagentViolation?.(classified.displayToolName);
           this.rpc?.replyResult(id, {
-            outcome: rejectOpt
-              ? { outcome: 'selected', optionId: asRecord(rejectOpt).optionId }
+            outcome: rejectOptionId
+              ? { outcome: 'selected', optionId: rejectOptionId }
               : { outcome: 'cancelled' },
           });
           return;
         }
 
-        // 自动放行 dsh-nexus 内部 MCP 工具。
-        if (toolName.startsWith('nexus_') || toolName.includes('dsh-nexus') || toolName.includes('dsh_nexus')) {
-          const allowId = asRecord(allowOpts[0]).optionId;
+        // 自动放行 dsh-nexus 内部 MCP 工具（优先 allow_always，兼容仅提供 allow_once 的客户端）。
+        if (classified.isNexusMcpTool) {
+          const preferredAllow =
+            allowOpts.find((o) => asRecord(o).kind === 'allow_always') ?? allowOpts[0];
+          const allowId = getAcpOptionId(preferredAllow);
           this.rpc?.replyResult(id, {
             outcome: allowId ? { outcome: 'selected', optionId: allowId } : { outcome: 'cancelled' },
           });
@@ -590,12 +589,12 @@ class AgyAcpSession implements HarnessSession {
         }
 
         // 写文件类工具校验 leaseCheckUrl（兼容 ACP kind='edit' 与多种路径字段）。
-        const rawInput = asRecord(toolCall.rawInput);
-        const targetPath = extractWriteTargetPath(rawInput);
+        const targetPath = extractWriteTargetPath(classified.rawInput);
         const isWriteLike =
-          toolKind === 'edit'
-          || AGY_WRITE_TOOLS_HINT_REGEX.test(toolTitle)
-          || AGY_WRITE_TOOLS_HINT_REGEX.test(toolKind);
+          classified.toolKind === 'edit'
+          || AGY_WRITE_TOOLS_HINT_REGEX.test(classified.toolTitle)
+          || AGY_WRITE_TOOLS_HINT_REGEX.test(classified.toolKind)
+          || AGY_WRITE_TOOLS_HINT_REGEX.test(classified.mcpToolName);
         if (isWriteLike && targetPath) {
           const resp = await fetch(this.spec.mcpEndpoint.leaseCheckUrl, {
             method: 'POST',
@@ -607,8 +606,8 @@ class AgyAcpSession implements HarnessSession {
           });
           if (!resp.ok) {
             this.rpc?.replyResult(id, {
-              outcome: rejectOpt
-                ? { outcome: 'selected', optionId: asRecord(rejectOpt).optionId }
+              outcome: rejectOptionId
+                ? { outcome: 'selected', optionId: rejectOptionId }
                 : { outcome: 'cancelled' },
             });
             return;
@@ -621,53 +620,71 @@ class AgyAcpSession implements HarnessSession {
               text: check.reason ?? `写入 ${targetPath} 被写锁阻止`,
             });
             this.rpc?.replyResult(id, {
-              outcome: rejectOpt
-                ? { outcome: 'selected', optionId: asRecord(rejectOpt).optionId }
+              outcome: rejectOptionId
+                ? { outcome: 'selected', optionId: rejectOptionId }
                 : { outcome: 'cancelled' },
             });
             return;
           }
         }
 
-        // 若存在多个 allow 类选项，桥接到 ctx.userQuestions 让人类选定精确 optionId。
+        // 若存在多个 allow 类选项，桥接到 ctx.userQuestions 让人类选定精确 optionId；
+        // 若后台无活跃前端回答者（NO_PROVIDER）或提问异常，优雅降级到 requestApproval + 全局横幅审批。
         if (allowOpts.length > 1 && this.sink.requestUserQuestion) {
-          const answers = await this.sink.requestUserQuestion([
-            {
-              id: 'acp-permission',
-              header: `AGY 权限选择 (${toolName})`,
-              question: `请选择 ${toolName} 的授权方式：`,
-              options: optionsRaw.map((o, idx) => {
-                const rec = asRecord(o);
-                return {
-                  id: typeof rec.optionId === 'string' ? rec.optionId : `opt-${idx}`,
-                  label: typeof rec.name === 'string' ? rec.name : String(rec.optionId ?? idx),
-                };
-              }),
-            },
-          ]);
-          const pickedRaw = answers['acp-permission']?.[0];
-          const matchedOpt = pickedRaw
-            ? optionsRaw.find((o) => {
-                const rec = asRecord(o);
-                return rec.optionId === pickedRaw || rec.name === pickedRaw;
-              })
-            : undefined;
-          const resolvedOptionId = matchedOpt
-            ? (typeof asRecord(matchedOpt).optionId === 'string' ? (asRecord(matchedOpt).optionId as string) : undefined)
-            : pickedRaw;
-          this.rpc?.replyResult(id, {
-            outcome: resolvedOptionId ? { outcome: 'selected', optionId: resolvedOptionId } : { outcome: 'cancelled' },
-          });
-          return;
+          try {
+            const answers = await this.sink.requestUserQuestion([
+              {
+                id: 'acp-permission',
+                header: `AGY 权限选择 (${classified.displayToolName})`,
+                question: `请选择 ${classified.displayToolName} 的授权方式：`,
+                options: optionsRaw.map((o, idx) => {
+                  const rec = asRecord(o);
+                  const optId = getAcpOptionId(rec);
+                  return {
+                    id: optId ?? `opt-${idx}`,
+                    label: typeof rec.name === 'string' ? rec.name : (optId ?? String(idx)),
+                  };
+                }),
+              },
+            ]);
+            const pickedRaw = answers['acp-permission']?.[0];
+            const matchedOpt = pickedRaw
+              ? optionsRaw.find((o) => {
+                  const rec = asRecord(o);
+                  return getAcpOptionId(rec) === pickedRaw || rec.name === pickedRaw;
+                })
+              : undefined;
+            const resolvedOptionId = matchedOpt
+              ? getAcpOptionId(matchedOpt)
+              : (pickedRaw || undefined);
+            if (resolvedOptionId) {
+              this.rpc?.replyResult(id, {
+                outcome: { outcome: 'selected', optionId: resolvedOptionId },
+              });
+              return;
+            }
+          } catch (questionError) {
+            if (isAbortLikeError(questionError)) {
+              this.rpc?.replyResult(id, { outcome: { outcome: 'cancelled' } });
+              return;
+            }
+            this.options.log?.warn(
+              `[agy-acp] userQuestions 多项权限交互不可用，降级为标准审批 (${classified.displayToolName}): ${
+                questionError instanceof Error ? questionError.message : String(questionError)
+              }`,
+            );
+          }
         }
 
         const outcome = await this.sink.requestApproval({
-          toolName,
+          toolName: classified.displayToolName,
           callId,
           reason: JSON.stringify(toolCall.rawInput ?? {}),
         });
-        const chosen = outcome === 'allowed-once' ? allowOpts[0] : rejectOpt;
-        const optionId = chosen ? asRecord(chosen).optionId : undefined;
+        const allowSingle =
+          allowOpts.find((o) => asRecord(o).kind === 'allow_once') ?? allowOpts[0];
+        const chosen = outcome === 'allowed-once' ? allowSingle : rejectOpt;
+        const optionId = getAcpOptionId(chosen);
         this.rpc?.replyResult(id, {
           outcome: optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' },
         });
@@ -682,10 +699,124 @@ class AgyAcpSession implements HarnessSession {
   }
 }
 
+export interface AcpPermissionToolClassification {
+  toolTitle: string;
+  toolKind: string;
+  rawInput: Record<string, unknown>;
+  serverName: string;
+  mcpToolName: string;
+  displayToolName: string;
+  isBlockedSubagent: boolean;
+  isNexusMcpTool: boolean;
+}
+
+export function classifyAcpPermissionTool(
+  toolCall: Record<string, unknown>,
+): AcpPermissionToolClassification {
+  const toolTitle = typeof toolCall.title === 'string' ? toolCall.title.trim() : '';
+  const toolKind = typeof toolCall.kind === 'string' ? toolCall.kind.trim() : '';
+  const rawInput = asRecord(toolCall.rawInput);
+  const meta = asRecord(toolCall._meta);
+
+  const serverName = pickNonEmptyString([
+    rawInput.ServerName,
+    rawInput.serverName,
+    rawInput.server_name,
+    rawInput.server,
+    meta.serverName,
+    meta.server_name,
+  ]);
+  const mcpToolName = pickNonEmptyString([
+    rawInput.ToolName,
+    rawInput.toolName,
+    rawInput.tool_name,
+    rawInput.tool,
+    meta.toolName,
+    meta.tool_name,
+  ]);
+  const displayToolName = mcpToolName || toolTitle || toolKind || 'unknown_tool';
+
+  const matchesBlockedSubagent = (value: string): boolean => {
+    const trimmed = value.trim();
+    if (!trimmed) return false;
+    const stripped = trimmed.replace(/^mcp\s+tool\s+/i, '').trim();
+    for (const candidate of [trimmed, stripped]) {
+      if (
+        AGY_BLOCKED_SUBAGENT_REGEX.test(candidate)
+        || candidate.toLowerCase().includes('subagent')
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const isBlockedSubagent = [toolTitle, toolKind, mcpToolName].some(matchesBlockedSubagent);
+
+  let isNexusMcpTool = false;
+  if (!isBlockedSubagent) {
+    const normalizedServer = serverName.toLowerCase();
+    if (normalizedServer) {
+      isNexusMcpTool = normalizedServer === 'dsh-nexus' || normalizedServer === 'dsh_nexus';
+    } else {
+      isNexusMcpTool = [toolTitle, mcpToolName].some((candidate) => (
+        candidate.startsWith('nexus_')
+        || candidate.includes('dsh-nexus')
+        || candidate.includes('dsh_nexus')
+        || NEXUS_MCP_TOOL_NAME_REGEX.test(candidate)
+      ));
+    }
+  }
+
+  return {
+    toolTitle,
+    toolKind,
+    rawInput,
+    serverName,
+    mcpToolName,
+    displayToolName,
+    isBlockedSubagent,
+    isNexusMcpTool,
+  };
+}
+
+function pickNonEmptyString(values: readonly unknown[]): string {
+  for (const val of values) {
+    if (typeof val === 'string' && val.trim()) {
+      return val.trim();
+    }
+  }
+  return '';
+}
+
+function getAcpOptionId(opt: unknown): string | undefined {
+  const rec = asRecord(opt);
+  if (typeof rec.optionId === 'string' && rec.optionId) {
+    return rec.optionId;
+  }
+  if (typeof rec.id === 'string' && rec.id) {
+    return rec.id;
+  }
+  return undefined;
+}
+
+function isAbortLikeError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const rec = err as { code?: unknown; name?: unknown };
+  return rec.code === 'ASK_ABORTED' || rec.name === 'AbortError';
+}
+
 function extractWriteTargetPath(rawInput: Record<string, unknown>): string | undefined {
-  for (const key of ['TargetFile', 'Path', 'AbsolutePath', 'path', 'file_path', 'filePath']) {
+  const keys = ['TargetFile', 'Path', 'AbsolutePath', 'path', 'file_path', 'filePath'];
+  for (const key of keys) {
     if (typeof rawInput[key] === 'string' && rawInput[key].trim()) {
       return rawInput[key].trim();
+    }
+  }
+  const nestedArgs = asRecord(rawInput.Arguments);
+  for (const key of keys) {
+    if (typeof nestedArgs[key] === 'string' && nestedArgs[key].trim()) {
+      return nestedArgs[key].trim();
     }
   }
   return undefined;

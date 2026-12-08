@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import {
   NEXUS_PRESET_IDS,
+  type ApprovalDecisionRequest,
   type BoardNote,
   type BoardTask,
   type CallerIdentity,
@@ -1120,8 +1121,11 @@ export class NexusCoordinator {
     nexus: NexusRecord,
     peer: PeerRecord,
     forwardEvent: (event: NormalizedEvent) => void,
-    requestHostApproval: (req: { toolName: string; callId?: string; reason?: string }) => Promise<'allowed-once' | 'rejected'>,
+    requestHostApproval: (
+      req: ApprovalDecisionRequest,
+    ) => Promise<'allowed-once' | 'rejected' | 'unavailable'>,
     requestHostQuestion?: NormalizedEventSink['requestUserQuestion'],
+    getAbortSignal?: () => AbortSignal | undefined,
   ): NormalizedEventSink {
     let lastTurnAnswer = '';
     return {
@@ -1159,6 +1163,11 @@ export class NexusCoordinator {
       },
 
       requestApproval: async (req) => {
+        const signal = req.signal ?? getAbortSignal?.();
+        if (signal?.aborted) {
+          return 'rejected';
+        }
+
         const approvalId = `appr-${randomUUID().slice(0, 10)}`;
         this.updatePeerStatus(nexus, peer, 'waiting_approval');
         let resolved = false;
@@ -1166,6 +1175,13 @@ export class NexusCoordinator {
         const externalResolve = new Promise<'allowed-once' | 'rejected'>((resolvePromise) => {
           finishWait = resolvePromise;
         });
+        const resolveExternal = (outcome: 'allowed-once' | 'rejected'): void => {
+          if (resolved) return;
+          resolved = true;
+          finishWait(outcome);
+        };
+        const onAbort = () => resolveExternal('rejected');
+        signal?.addEventListener('abort', onAbort, { once: true });
 
         this.pendingApprovals.set(approvalId, {
           id: approvalId,
@@ -1177,22 +1193,28 @@ export class NexusCoordinator {
           callId: req.callId,
           reason: req.reason,
           createdAt: Date.now(),
-          resolver: (outcome) => {
-            if (resolved) return;
-            resolved = true;
-            finishWait(outcome);
-          },
+          resolver: resolveExternal,
         });
         this.emitChange(nexus.id, 'approval-requested');
 
         try {
+          const hostDecision = Promise.resolve()
+            .then(() => requestHostApproval(req))
+            .then((outcome) => (outcome === 'unavailable' ? externalResolve : outcome))
+            .catch((err) => {
+              this.deps.log.warn(
+                `[dsh-nexus] 宿主审批回调异常，fail-closed 拒绝工具 ${req.toolName}: ${String(err)}`,
+              );
+              return 'rejected' as const;
+            });
           const outcome = await Promise.race([
-            requestHostApproval(req),
+            hostDecision,
             externalResolve,
           ]);
           return outcome;
         } finally {
           resolved = true;
+          signal?.removeEventListener('abort', onAbort);
           this.pendingApprovals.delete(approvalId);
           if (peer.status === 'waiting_approval') {
             this.updatePeerStatus(nexus, peer, 'running');

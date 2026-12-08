@@ -191,6 +191,7 @@ export interface ApprovalDecisionRequest {
   toolName: string;
   callId?: string;
   reason?: string;
+  signal?: AbortSignal;
 }
 
 export interface QuestionOptionItem {

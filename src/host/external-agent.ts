@@ -327,12 +327,15 @@ export class ExternalHarnessAgent implements DshAgentLike, PeerRuntimeHost {
             toolName: req.toolName,
             callId: req.callId,
             reason: req.reason,
-            signal: this.activeAbort?.signal,
+            signal: req.signal ?? this.activeAbort?.signal,
           });
-          return outcome === 'allowed-once' ? 'allowed-once' : 'rejected';
+          if (outcome === 'allowed-once') return 'allowed-once';
+          if (outcome === 'unavailable') return 'unavailable';
+          return 'rejected';
         },
         this.loader.services.get('userQuestions')
           ? async (questions) => {
+              this.translator.ensureTurnAndStepOpen();
               const uq = this.loader.services.get('userQuestions') as DshUserQuestionsServiceLike | undefined;
               if (!uq) return {};
               const res = await uq.ask({
@@ -369,6 +372,7 @@ export class ExternalHarnessAgent implements DshAgentLike, PeerRuntimeHost {
               return normalized;
             }
           : undefined,
+        () => this.activeAbort?.signal,
       );
 
       const session =

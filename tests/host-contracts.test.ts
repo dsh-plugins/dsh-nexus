@@ -1672,4 +1672,84 @@ describe('DSH 0.2.2 AgentFactory 代理、snapshotEvents、persistence.open 与�
       messageBus.dispose();
     }
   });
+
+  it('coordinator.createPeerSink keeps background-peer approvals pending on unavailable until resolved via global banner or aborted', async () => {
+    const { coordinator, messageBus } = createTestCoordinator('dshn-bg-approval', new Map([['dsh-native', new DshNativeAdapter()]]));
+    coordinator.attachHostBridge({
+      async createPeerSession({ peer }) {
+        return {
+          peerId: peer.peerId,
+          sendPrompt: async () => {},
+          cancelTurn: async () => {},
+          readEvents: () => [],
+          readTranscriptSummary: () => ({ cursor: 0, summaryText: '', modifiedFiles: [] }),
+          dispose: async () => {},
+        };
+      },
+      async ensureLivePeerHost() {
+        throw new Error('not expected');
+      },
+      async readSessionEvents() {
+        return [];
+      },
+    });
+    try {
+      const { nexus, initialPeer } = await coordinator.createNexus({
+        name: 'BgApprovalMesh',
+        cwd: '/tmp',
+        initialPeer: {
+          alias: 'lead',
+          harness: 'dsh-native',
+          role: 'architect',
+        },
+      });
+
+      const activeAbort = new AbortController();
+      const sink = coordinator.createPeerSink(
+        nexus,
+        initialPeer,
+        () => {},
+        async () => 'unavailable',
+        undefined,
+        () => activeAbort.signal,
+      );
+
+      // Case 1: 宿主返回 'unavailable' 时，挂起等待全局横幅审批而非立即 reject。
+      const pendingPromise = sink.requestApproval({
+        toolName: 'run_command',
+        callId: 'bg-call-1',
+        reason: '{"CommandLine":"echo ok"}',
+      });
+
+      await new Promise((r) => setTimeout(r, 20));
+      const pendingList = coordinator.listPendingApprovals(nexus.id);
+      assert.equal(pendingList.length, 1);
+      assert.equal(pendingList[0]?.toolName, 'run_command');
+      assert.equal(
+        coordinator.getNexus(nexus.id)?.peers.find((p) => p.peerId === initialPeer.peerId)?.status,
+        'waiting_approval',
+      );
+
+      assert.equal(await coordinator.resolvePendingApproval(pendingList[0]!.id, 'allowed-once'), true);
+      const outcome1 = await pendingPromise;
+      assert.equal(outcome1, 'allowed-once');
+      assert.equal(coordinator.listPendingApprovals(nexus.id).length, 0);
+
+      // Case 2: 若轮次被 abort，处于 'unavailable' 等待中的审批立即 settle 为 'rejected' 且清理挂起列表。
+      const abortPromise = sink.requestApproval({
+        toolName: 'run_command',
+        callId: 'bg-call-2',
+        reason: '{"CommandLine":"echo cancelled"}',
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(coordinator.listPendingApprovals(nexus.id).length, 1);
+      activeAbort.abort();
+      const outcome2 = await abortPromise;
+      assert.equal(outcome2, 'rejected');
+      assert.equal(coordinator.listPendingApprovals(nexus.id).length, 0);
+    } finally {
+      await coordinator.dispose();
+      messageBus.dispose();
+    }
+  });
 });

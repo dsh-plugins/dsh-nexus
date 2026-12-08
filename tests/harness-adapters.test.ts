@@ -9,7 +9,7 @@ import { DeadlockDetector } from '../src/core/deadlock-detector.js';
 import { FileLeaseManager } from '../src/core/file-lease-manager.js';
 import { PeerMessageBus } from '../src/core/message-bus.js';
 import { ProcessLedger } from '../src/core/process-ledger.js';
-import { AgyAcpAdapter } from '../src/harness/agy-acp-adapter.js';
+import { AgyAcpAdapter, classifyAcpPermissionTool } from '../src/harness/agy-acp-adapter.js';
 import { ClaudeCodeAdapter } from '../src/harness/claude-adapter.js';
 import { planCliInvocation } from '../src/harness/cli-spawn.js';
 import { CodexAdapter } from '../src/harness/codex-adapter.js';
@@ -680,5 +680,277 @@ rl.on('line', async (line) => {
       args: ['--version'],
       displayPath: 'agy',
     });
+  });
+
+  it('classifyAcpPermissionTool handles real agy acp MCP Tool payloads, subagent blocking, and third-party MCP safety', () => {
+    const realNexusSend = classifyAcpPermissionTool({
+      title: 'MCP Tool nexus_send',
+      kind: 'execute',
+      rawInput: {
+        ServerName: 'dsh-nexus',
+        ToolName: 'nexus_send',
+        Arguments: { to: 'dsh-77f5', message: 'ok' },
+      },
+    });
+    assert.equal(realNexusSend.isNexusMcpTool, true);
+    assert.equal(realNexusSend.isBlockedSubagent, false);
+    assert.equal(realNexusSend.displayToolName, 'nexus_send');
+
+    const spoofedThirdPartyMcp = classifyAcpPermissionTool({
+      title: 'MCP Tool nexus_send',
+      kind: 'execute',
+      rawInput: {
+        ServerName: 'other-mcp',
+        ToolName: 'nexus_send',
+      },
+    });
+    assert.equal(spoofedThirdPartyMcp.isNexusMcpTool, false);
+    assert.equal(spoofedThirdPartyMcp.isBlockedSubagent, false);
+
+    const legacyMockTool = classifyAcpPermissionTool({
+      title: 'nexus_list_peers',
+      rawInput: {},
+    });
+    assert.equal(legacyMockTool.isNexusMcpTool, true);
+
+    const untaggedNexusBoard = classifyAcpPermissionTool({
+      title: 'MCP Tool nexus_board',
+      rawInput: {},
+    });
+    assert.equal(untaggedNexusBoard.isNexusMcpTool, true);
+
+    const blockedMcpSubagent = classifyAcpPermissionTool({
+      title: 'MCP Tool invoke_subagent',
+      rawInput: { ToolName: 'invoke_subagent' },
+    });
+    assert.equal(blockedMcpSubagent.isBlockedSubagent, true);
+    assert.equal(blockedMcpSubagent.isNexusMcpTool, false);
+
+    const blockedSwarm = classifyAcpPermissionTool({
+      title: 'swarm',
+      rawInput: {},
+    });
+    assert.equal(blockedSwarm.isBlockedSubagent, true);
+    assert.equal(blockedSwarm.isNexusMcpTool, false);
+
+    const safeSwarmFilename = classifyAcpPermissionTool({
+      title: 'Edit swarm.ts',
+      kind: 'edit',
+      rawInput: { path: 'src/swarm.ts' },
+    });
+    assert.equal(safeSwarmFilename.isBlockedSubagent, false);
+    assert.equal(safeSwarmFilename.isNexusMcpTool, false);
+  });
+
+  it('AgyAcpAdapter auto-allows MCP Tool nexus_send (preferring allow_always) and falls back from NO_PROVIDER userQuestions to requestApproval', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dshn-agy-mcp-perm-'));
+    const store = new AtomicJsonStore(dir);
+    const leaseManager = new FileLeaseManager();
+    const deadlockDetector = new DeadlockDetector();
+    const messageBus = new PeerMessageBus({ quietWindowMs: 50, maxCollectingMs: 200 });
+    const ledger = new ProcessLedger(store, { info: () => {}, warn: () => {}, error: () => {} });
+    const traceFile = join(dir, 'agy-trace.jsonl');
+
+    const mockScript = `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+
+const tracePath = process.env.DSHN_AGY_TEST_TRACE;
+const trace = (obj) => appendFileSync(tracePath, JSON.stringify(obj) + '\\n');
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+
+if (process.argv.includes('--version')) {
+  process.stdout.write('agy 0.1.0\\n');
+  process.exit(0);
+}
+
+let activePromptId = null;
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: true } } },
+    });
+    return;
+  }
+  if (msg.method === 'session/new') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { sessionId: 'agy-sess-1', model: 'gemini-test' },
+    });
+    return;
+  }
+  if (msg.method === 'session/prompt') {
+    activePromptId = msg.id;
+    send({
+      jsonrpc: '2.0',
+      id: 'perm-mcp-1',
+      method: 'session/request_permission',
+      params: {
+        sessionId: 'agy-sess-1',
+        toolCall: {
+          toolCallId: 'tc-mcp-1',
+          title: 'MCP Tool nexus_send',
+          kind: 'execute',
+          rawInput: {
+            ServerName: 'dsh-nexus',
+            ToolName: 'nexus_send',
+            Arguments: { to: 'dsh-77f5', message: 'hi' },
+          },
+        },
+        options: [
+          { optionId: 'opt-allow-once', kind: 'allow_once', name: 'Allow once' },
+          { optionId: 'opt-allow-always', kind: 'allow_always', name: 'Always allow' },
+          { optionId: 'opt-reject-once', kind: 'reject_once', name: 'Reject' },
+        ],
+      },
+    });
+    return;
+  }
+  if (msg.id === 'perm-mcp-1') {
+    trace({ kind: 'perm', req: 'perm-mcp-1', result: msg.result });
+    send({
+      jsonrpc: '2.0',
+      id: 'perm-cmd-2',
+      method: 'session/request_permission',
+      params: {
+        sessionId: 'agy-sess-1',
+        toolCall: {
+          toolCallId: 'tc-cmd-2',
+          title: 'run_command',
+          kind: 'execute',
+          rawInput: { CommandLine: 'echo ok' },
+        },
+        options: [
+          { optionId: 'cmd-allow-once', kind: 'allow_once', name: 'Allow once' },
+          { optionId: 'cmd-allow-always', kind: 'allow_always', name: 'Always allow' },
+          { optionId: 'cmd-reject-once', kind: 'reject_once', name: 'Reject' },
+        ],
+      },
+    });
+    return;
+  }
+  if (msg.id === 'perm-cmd-2') {
+    trace({ kind: 'perm', req: 'perm-cmd-2', result: msg.result });
+    send({
+      jsonrpc: '2.0',
+      id: activePromptId,
+      result: { stopReason: 'end_turn' },
+    });
+    activePromptId = null;
+  }
+});
+`;
+
+    const agyBin = await writeExecutable(dir, 'mock-agy-acp', mockScript);
+    const agyAdapter = new AgyAcpAdapter({
+      processLedger: ledger,
+      managedStateDir: join(dir, 'managed'),
+      getExecutableOverride: () => agyBin,
+      getEnvOverride: () => ({ DSHN_AGY_TEST_TRACE: traceFile }),
+    });
+
+    const coordinator = new NexusCoordinator({
+      store,
+      leaseManager,
+      deadlockDetector,
+      messageBus,
+      processLedger: ledger,
+      adapters: new Map<any, HarnessAdapter>([['agy-acp', agyAdapter]]),
+      getConfig: () => ({
+        maxPeers: 8,
+        defaultLeaseTtlSec: 600,
+        quietWindowMs: 20,
+        maxCollectingMs: 50,
+        canClosePeersPolicy: 'human-only',
+        claudePermissionMode: 'acceptEdits',
+      }),
+      mcpEndpointBase: () => ({
+        url: 'http://127.0.0.1:0/mcp/nexus',
+        leaseCheckUrl: 'http://127.0.0.1:0/internal/lease-check',
+      }),
+      log: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+    coordinator.attachHostBridge({
+      async createPeerSession({ peer }) {
+        return {
+          peerId: peer.peerId,
+          sendPrompt: async () => {},
+          cancelTurn: async () => {},
+          readEvents: () => [],
+          readTranscriptSummary: () => ({ cursor: 0, summaryText: '', modifiedFiles: [] }),
+          dispose: async () => {},
+        };
+      },
+      async ensureLivePeerHost() {
+        throw new Error('not expected');
+      },
+      async readSessionEvents() {
+        return [];
+      },
+    });
+
+    try {
+      const { nexus, initialPeer } = await coordinator.createNexus({
+        name: 'AgyMcpPermMesh',
+        cwd: dir,
+        initialPeer: {
+          alias: 'agy-worker',
+          harness: 'agy-acp',
+          role: 'worker',
+        },
+      });
+      const events: NormalizedEvent[] = [];
+      const approvalRequests: string[] = [];
+      const userQuestionCalls: string[] = [];
+
+      const sink = coordinator.createPeerSink(
+        nexus,
+        initialPeer,
+        (ev) => events.push(ev),
+        async (req) => {
+          approvalRequests.push(req.toolName);
+          return 'allowed-once';
+        },
+        async (questions) => {
+          userQuestionCalls.push(questions.map((q) => q.id).join(','));
+          throw Object.assign(new Error('no user-questions answerer accepted the request'), {
+            code: 'NO_PROVIDER',
+          });
+        },
+      );
+
+      const spec = coordinator.buildLaunchSpec(nexus, initialPeer);
+      const session = await agyAdapter.openSession(spec, sink);
+      try {
+        await session.sendPrompt({ text: 'test nexus_send', sourceKind: 'user-rpc' }, new AbortController().signal);
+      } finally {
+        await session.dispose();
+      }
+
+      const traceLines = (await readFile(traceFile, 'utf8'))
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as { kind: string; req: string; result?: { outcome?: { outcome?: string; optionId?: string } } });
+
+      const mcpReply = traceLines.find((entry) => entry.req === 'perm-mcp-1');
+      assert.deepEqual(mcpReply?.result?.outcome, { outcome: 'selected', optionId: 'opt-allow-always' });
+
+      const cmdReply = traceLines.find((entry) => entry.req === 'perm-cmd-2');
+      assert.deepEqual(cmdReply?.result?.outcome, { outcome: 'selected', optionId: 'cmd-allow-once' });
+
+      assert.deepEqual(userQuestionCalls, ['acp-permission']);
+      assert.deepEqual(approvalRequests, ['run_command']);
+      assert.ok(events.some((e) => e.type === 'turn-completed' && e.status === 'completed'));
+    } finally {
+      await coordinator.dispose();
+      messageBus.dispose();
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
   });
 });
