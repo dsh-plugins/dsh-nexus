@@ -1,7 +1,6 @@
-import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { promisify } from 'node:util';
 import type { ProcessLedger } from '../core/process-ledger.js';
 import type {
   HarnessAdapter,
@@ -13,9 +12,8 @@ import type {
   NormalizedEventSink,
   NormalizedPrompt,
 } from '../protocol/types.js';
+import { execCliFile, spawnCli } from './cli-spawn.js';
 import { LineRpcChannel, TailRingBuffer, type JsonRpcMessage } from './line-rpc.js';
-
-const execFileAsync = promisify(execFile);
 
 export const AGY_BLOCKED_SUBAGENT_REGEX =
   /^(invoke_subagent|define_subagent|manage_subagents|swarm|run_workflow)$/;
@@ -71,15 +69,12 @@ export class AgyAcpAdapter implements HarnessAdapter {
 
   async probeAvailability(): Promise<HarnessAvailability> {
     const cmd = this.resolveExecutable();
-    const isOverride = Boolean(this.options.getExecutableOverride?.()?.trim());
     const env = this.buildEnv();
     const sshFlag = Boolean(env.SSH_CONNECTION);
     try {
-      const { stdout, stderr } = await execFileAsync(cmd, ['--version'], {
+      const { stdout, stderr, displayPath } = await execCliFile(cmd, ['--version'], {
         env,
         timeout: 4000,
-        shell: process.platform === 'win32' && !isOverride,
-        windowsHide: true,
       });
       const versionLine = (stdout || stderr)
         .trim()
@@ -90,7 +85,7 @@ export class AgyAcpAdapter implements HarnessAdapter {
         harness: this.id,
         available: true,
         ...(versionLine ? { version: versionLine } : {}),
-        executablePath: cmd,
+        executablePath: displayPath,
         diagnostics: {
           protocol: 'ACP JSON-RPC stdio',
           sshConnectionPresent: String(sshFlag),
@@ -294,12 +289,9 @@ class AgyAcpSession implements HarnessSession {
   async open(
     mode: { mode: 'new' } | { mode: 'load'; sessionId: string } | { mode: 'fork'; sourceSessionId: string },
   ): Promise<void> {
-    const child = spawn(this.executable, ['acp'], {
+    const { child } = spawnCli(this.executable, ['acp'], {
       cwd: this.spec.cwd,
       env: this.env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      shell: process.platform === 'win32' && !this.options.getExecutableOverride?.()?.trim(),
-      windowsHide: true,
     });
     this.child = child;
 

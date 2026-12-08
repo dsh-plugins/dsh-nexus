@@ -11,6 +11,7 @@ import { PeerMessageBus } from '../src/core/message-bus.js';
 import { ProcessLedger } from '../src/core/process-ledger.js';
 import { AgyAcpAdapter } from '../src/harness/agy-acp-adapter.js';
 import { ClaudeCodeAdapter } from '../src/harness/claude-adapter.js';
+import { planCliInvocation } from '../src/harness/cli-spawn.js';
 import { CodexAdapter } from '../src/harness/codex-adapter.js';
 import type {
   HarnessAdapter,
@@ -20,6 +21,13 @@ import type {
 } from '../src/protocol/types.js';
 
 async function writeExecutable(dir: string, name: string, script: string): Promise<string> {
+  if (process.platform === 'win32') {
+    const scriptPath = join(dir, `${name}.mjs`);
+    const cmdPath = join(dir, `${name}.cmd`);
+    await writeFile(scriptPath, script, 'utf8');
+    await writeFile(cmdPath, `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`, 'utf8');
+    return cmdPath;
+  }
   const filePath = join(dir, name);
   await writeFile(filePath, script, 'utf8');
   await chmod(filePath, 0o755);
@@ -64,7 +72,7 @@ process.exit(1);
       assert.equal(presentProbe.available, true);
       assert.equal(presentProbe.version, 'codex-cli 0.99.1');
     } finally {
-      await rm(dir, { recursive: true, force: true });
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
@@ -105,7 +113,7 @@ process.exit(1);
       assert.equal(presentProbe.available, true);
       assert.equal(presentProbe.version, 'agy 2.4.0');
     } finally {
-      await rm(dir, { recursive: true, force: true });
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
@@ -146,6 +154,7 @@ const sendControl = (request) => {
 };
 
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('close', () => process.exit(0));
 rl.on('line', async (line) => {
   const trimmed = line.trim();
   if (!trimmed) return;
@@ -460,6 +469,10 @@ rl.on('line', async (line) => {
       assert.ok(spawns[0].argv.includes('--disallowedTools'));
       assert.ok(spawns[0].argv.includes('--permission-mode'));
       assert.ok(spawns[0].argv.includes('acceptEdits'));
+      const mcpFlagIdx = spawns[0].argv.indexOf('--mcp-config');
+      assert.ok(mcpFlagIdx >= 0);
+      const parsedMcp = JSON.parse(spawns[0].argv[mcpFlagIdx + 1]);
+      assert.equal(parsedMcp.mcpServers['dsh-nexus'].url, spec.mcpEndpoint.url);
 
       assert.ok(spawns[1].argv.includes('--resume'));
       assert.ok(spawns[1].argv.includes('claude-sess-1'));
@@ -503,7 +516,92 @@ rl.on('line', async (line) => {
       }
       await coordinator.dispose();
       messageBus.dispose();
-      await rm(dir, { recursive: true, force: true });
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
+  });
+
+  it('planCliInvocation resolves Windows PATH/PATHEXT, .mjs scripts, and BatBadBut-safe .cmd shims', () => {
+    const posixPlan = planCliInvocation('claude', ['--version', '{"a":1}'], {
+      platform: 'linux',
+    });
+    assert.deepEqual(posixPlan, {
+      command: 'claude',
+      args: ['--version', '{"a":1}'],
+      displayPath: 'claude',
+    });
+
+    const fakeEnv: NodeJS.ProcessEnv = {
+      Path: 'C:\\Tools\\Bin;"C:\\Users\\Alice\\AppData\\Roaming\\npm"',
+      PATHEXT: '.COM;.EXE;.BAT;.CMD',
+      ComSpec: 'C:\\Windows\\System32\\cmd.exe',
+    };
+
+    // Prefer .EXE over .CMD when both exist in PATH
+    const exePlan = planCliInvocation('codex', ['app-server', '--stdio'], {
+      platform: 'win32',
+      env: fakeEnv,
+      existsFile: (p) =>
+        p === 'C:\\Tools\\Bin\\codex.EXE' ||
+        p === 'C:\\Tools\\Bin\\codex.CMD',
+    });
+    assert.equal(exePlan.command, 'C:\\Tools\\Bin\\codex.EXE');
+    assert.deepEqual(exePlan.args, ['app-server', '--stdio']);
+    assert.equal(exePlan.displayPath, 'C:\\Tools\\Bin\\codex.EXE');
+    assert.equal(exePlan.windowsVerbatimArguments, undefined);
+
+    // Resolve .cmd shim on PATH with BatBadBut-safe double-quote + % escaping
+    const cmdPlan = planCliInvocation(
+      'claude',
+      ['--mcp-config', '{"mcpServers":{"x":1}}', '--prompt', '100% ok'],
+      {
+        platform: 'win32',
+        env: fakeEnv,
+        existsFile: (p) => p === 'C:\\Users\\Alice\\AppData\\Roaming\\npm\\claude.CMD',
+      },
+    );
+    assert.equal(cmdPlan.command, 'C:\\Windows\\System32\\cmd.exe');
+    assert.equal(cmdPlan.displayPath, 'C:\\Users\\Alice\\AppData\\Roaming\\npm\\claude.CMD');
+    assert.equal(cmdPlan.windowsVerbatimArguments, true);
+    assert.deepEqual(cmdPlan.args.slice(0, 5), ['/d', '/e:on', '/v:off', '/s', '/c']);
+    assert.equal(
+      cmdPlan.args[5],
+      '""C:\\Users\\Alice\\AppData\\Roaming\\npm\\claude.CMD" "--mcp-config" "{""mcpServers"":{""x"":1}}" "--prompt" "100%%cd:~,% ok""',
+    );
+
+    // Resolve .mjs override directly via Node without cmd.exe
+    const mjsPlan = planCliInvocation('D:\\scripts\\custom-cli.mjs', ['--version'], {
+      platform: 'win32',
+      env: fakeEnv,
+      execPath: 'C:\\Program Files\\nodejs\\node.exe',
+      existsFile: (p) => p === 'D:\\scripts\\custom-cli.mjs',
+    });
+    assert.deepEqual(mjsPlan, {
+      command: 'C:\\Program Files\\nodejs\\node.exe',
+      args: ['D:\\scripts\\custom-cli.mjs', '--version'],
+      displayPath: 'D:\\scripts\\custom-cli.mjs',
+    });
+
+    // Missing CLI falls back cleanly without cmd.exe so ENOENT surfaces reliably
+    const missingPlan = planCliInvocation('codex', ['--version'], {
+      platform: 'win32',
+      env: fakeEnv,
+      existsFile: () => false,
+    });
+    assert.deepEqual(missingPlan, {
+      command: 'codex',
+      args: ['--version'],
+      displayPath: 'codex',
+    });
+
+    // Reject CR/LF in .cmd arguments to prevent batch injection
+    assert.throws(
+      () =>
+        planCliInvocation('claude', ['line1\nline2'], {
+          platform: 'win32',
+          env: fakeEnv,
+          existsFile: (p) => p === 'C:\\Users\\Alice\\AppData\\Roaming\\npm\\claude.CMD',
+        }),
+      TypeError,
+    );
   });
 });

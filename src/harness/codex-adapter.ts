@@ -1,5 +1,4 @@
-import { execFile, spawn, type ChildProcess } from 'node:child_process';
-import { promisify } from 'node:util';
+import type { ChildProcess } from 'node:child_process';
 import type { ProcessLedger } from '../core/process-ledger.js';
 import type {
   HarnessAdapter,
@@ -11,9 +10,8 @@ import type {
   NormalizedEventSink,
   NormalizedPrompt,
 } from '../protocol/types.js';
+import { execCliFile, spawnCli } from './cli-spawn.js';
 import { LineRpcChannel, TailRingBuffer, type JsonRpcMessage } from './line-rpc.js';
-
-const execFileAsync = promisify(execFile);
 
 export interface CodexAdapterOptions {
   processLedger: ProcessLedger;
@@ -56,14 +54,12 @@ export class CodexAdapter implements HarnessAdapter {
   async probeAvailability(): Promise<HarnessAvailability> {
     const execInfo = this.resolveExecutable();
     try {
-      const { stdout, stderr } = await execFileAsync(
+      const { stdout, stderr, displayPath } = await execCliFile(
         execInfo.command,
         [...execInfo.prefixArgs, '--version'],
         {
           env: process.env,
           timeout: 4000,
-          shell: process.platform === 'win32' && !execInfo.isOverride,
-          windowsHide: true,
         },
       );
       const versionLine = (stdout || stderr)
@@ -75,7 +71,7 @@ export class CodexAdapter implements HarnessAdapter {
         harness: this.id,
         available: true,
         ...(versionLine ? { version: versionLine } : {}),
-        executablePath: execInfo.prefixArgs[0] ?? execInfo.command,
+        executablePath: execInfo.prefixArgs[0] ?? displayPath,
         diagnostics: { protocol: 'app-server --stdio (JSON-RPC v2)' },
       };
     } catch (error) {
@@ -152,12 +148,9 @@ class CodexHarnessSession implements HarnessSession {
       'features.multi_agent_v2=false',
     ];
 
-    const child = spawn(this.execInfo.command, args, {
+    const { child } = spawnCli(this.execInfo.command, args, {
       cwd: this.spec.cwd,
       env: process.env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      shell: process.platform === 'win32' && !this.execInfo.isOverride,
-      windowsHide: true,
     });
     this.child = child;
 

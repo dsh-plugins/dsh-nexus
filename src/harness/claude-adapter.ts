@@ -1,7 +1,6 @@
-import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createInterface, type Interface } from 'node:readline';
-import { promisify } from 'node:util';
 import type { FileLeaseManager } from '../core/file-lease-manager.js';
 import type { ProcessLedger } from '../core/process-ledger.js';
 import type {
@@ -14,9 +13,8 @@ import type {
   NormalizedEventSink,
   NormalizedPrompt,
 } from '../protocol/types.js';
+import { execCliFile, spawnCli } from './cli-spawn.js';
 import { TailRingBuffer } from './line-rpc.js';
-
-const execFileAsync = promisify(execFile);
 
 export const CLAUDE_DISALLOWED_SUBAGENT_TOOLS = [
   'Agent',
@@ -84,11 +82,9 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
   async probeAvailability(): Promise<HarnessAvailability> {
     const execInfo = this.resolveExecutable();
     try {
-      const { stdout, stderr } = await execFileAsync(execInfo.command, ['--version'], {
+      const { stdout, stderr, displayPath } = await execCliFile(execInfo.command, ['--version'], {
         env: process.env,
         timeout: 4000,
-        shell: process.platform === 'win32' && !execInfo.isOverride,
-        windowsHide: true,
       });
       const versionLine = (stdout || stderr)
         .trim()
@@ -99,7 +95,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
         harness: this.id,
         available: true,
         ...(versionLine ? { version: versionLine } : {}),
-        executablePath: execInfo.command,
+        executablePath: displayPath,
         diagnostics: { protocol: 'Claude Code CLI (stream-json stdio)' },
       };
     } catch (error) {
@@ -219,12 +215,9 @@ class ClaudeHarnessSession implements HarnessSession {
     }
     delete env.NODE_OPTIONS;
 
-    const child = spawn(this.execInfo.command, args, {
+    const { child } = spawnCli(this.execInfo.command, args, {
       cwd: this.spec.cwd,
       env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      shell: process.platform === 'win32' && !this.execInfo.isOverride,
-      windowsHide: true,
     });
     this.child = child;
 
