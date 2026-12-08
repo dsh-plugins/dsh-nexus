@@ -1,3 +1,0 @@
-name: Nexus · DeepSeek 原生
-description: 启用完整本地编码工具集，禁用原生 subagent/workflow/ralph，全部协作与分叉统一走 nexus_* 总线。
-order: 50

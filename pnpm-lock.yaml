@@ -12,9 +12,12 @@ importers:
         specifier: ^3.25.76
         version: 3.25.76
     devDependencies:
-      '@dsh-plugin/dsh-loader':
-        specifier: 2.0.0-dev.45752173879
-        version: 2.0.0-dev.45752173879(@types/react@18.3.32)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)
+      '@arco-design/web-react':
+        specifier: ^2.66.18
+        version: 2.66.19(@types/react@18.3.32)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)
+      '@dsh-plugin/dsh-ui-components':
+        specifier: 0.1.0-dev.45544484650
+        version: 0.1.0-dev.45544484650(@dsh-plugin/dsh-loader@2.0.0-dev.45752173879(@types/react@18.3.32)(react-dom@18.3.1(react@18.3.1))(react@18.3.1))(react-dom@18.3.1(react@18.3.1))(react@18.3.1)
       '@types/node':
         specifier: ^24.10.1
         version: 24.19.4
@@ -67,6 +70,14 @@ packages:
         optional: true
       react-dom:
         optional: true
+
+  '@dsh-plugin/dsh-ui-components@0.1.0-dev.45544484650':
+    resolution: {integrity: sha512-VI/7238+eAn/6PT7gXG/FDrG72DG8WwAim03r1kWcHE19F4Q+qa8xson83pHPYcFsqY1A/Ejj2eLFid0apE5pw==}
+    engines: {node: '>=24.9.0'}
+    peerDependencies:
+      '@dsh-plugin/dsh-loader': ^2.0.0-0
+      react: '>=18'
+      react-dom: '>=18'
 
   '@emnapi/core@2.0.0-beta.2':
     resolution: {integrity: sha512-MzCVoWtcg4Pm2B3je5mMvYMvj3MmBKw+fU7vbsJc9/iT8ip6/eYIHo/Dsm/mr+wsHB6SEyJDuxB09Yy6r/8+4A==}
@@ -1145,6 +1156,14 @@ snapshots:
     transitivePeerDependencies:
       - '@types/react'
       - supports-color
+
+  '@dsh-plugin/dsh-ui-components@0.1.0-dev.45544484650(@dsh-plugin/dsh-loader@2.0.0-dev.45752173879(@types/react@18.3.32)(react-dom@18.3.1(react@18.3.1))(react@18.3.1))(react-dom@18.3.1(react@18.3.1))(react@18.3.1)':
+    dependencies:
+      '@dsh-plugin/dsh-loader': 2.0.0-dev.45752173879(@types/react@18.3.32)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)
+      '@icon-park/react': 1.4.2(react-dom@18.3.1(react@18.3.1))(react@18.3.1)
+      dayjs: 1.11.23
+      react: 18.3.1
+      react-dom: 18.3.1(react@18.3.1)
 
   '@emnapi/core@2.0.0-beta.2':
     dependencies:

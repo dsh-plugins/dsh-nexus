@@ -1,7 +1,7 @@
 {
   "name": "@dsh-plugin/dsh-nexus",
   "version": "0.1.1",
-  "description": "DSH 平级网状多 Agent 编排器：以原生运行时协同驱动 DeepSeek、Codex、Antigravity 与 Claude Code，统一调度与分叉并在原生对话中完整呈现。",
+  "description": "将本地安装的 Codex、Claude Code 与 Antigravity CLI 接入 DSH 原生模型选择与推理体系，兼容标准模式、PTC 模式与全部 DSH 工具。",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -17,11 +17,11 @@
     "dsh",
     "deepseek-harness",
     "dsh-bundle",
-    "multi-agent",
-    "nexus",
+    "llm-provider",
     "codex",
     "claude-code",
     "antigravity",
+    "cli",
     "mcp"
   ],
   "publishConfig": {
@@ -36,22 +36,18 @@
       "default": "./lib/index.js"
     },
     "./client": "./lib/client.js",
-    "./loader-check": "./loader-check.mjs",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",
     "./package.json": "./package.json"
   },
   "files": [
     "lib",
-    "presets",
     "locale",
     "icon.svg",
-    "loader-check.mjs",
     "cordis.patch.yml",
     "README.md",
     "README.zh_CN.md",
-    "LICENSE",
-    "docs"
+    "LICENSE"
   ],
   "scripts": {
     "clean": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('lib', { recursive: true, force: true });\"",
@@ -71,18 +67,18 @@
     "client": {
       "platform": "web",
       "inject": [
-        "@dsh-plugin/dsh-loader"
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-settings"
       ]
     }
-  },
-  "peerDependencies": {
-    "@dsh-plugin/dsh-loader": "^2.0.0-0"
   },
   "dependencies": {
     "zod": "^3.25.76"
   },
   "devDependencies": {
-    "@dsh-plugin/dsh-loader": "2.0.0-dev.45752173879",
+    "@arco-design/web-react": "^2.66.18",
+    "@dsh-plugin/dsh-ui-components": "0.1.0-dev.45544484650",
     "@types/node": "^24.10.1",
     "@types/react": "^18.3.31",
     "@types/react-dom": "^18.3.7",

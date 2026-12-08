@@ -1,26 +1,13 @@
 {
   "meta": {
-    "title": "Nexus 多智能体协同网",
-    "description": "去中心化平级网状多 Agent 编排器：以原生运行时协同驱动 DeepSeek、Codex、Antigravity 与 Claude Code，并在原生对话界面中完整可视化。"
+    "title": "CLI 模型源 (Codex / Claude Code / Antigravity)",
+    "description": "将本地安装的 Codex、Claude Code 与 Antigravity CLI 注册为 DSH 原生模型提供方，直接出现在对话框「模型选择」中并支持实时推理强度、标准模式、PTC 模式及全量 DSH 工具。"
   },
   "ui": {
-    "panelTitle": "Nexus 协同网络",
-    "newNexus": "新建 Nexus",
-    "addPeer": "加入平级节点",
-    "forkPeer": "分叉当前节点",
-    "refresh": "刷新",
-    "peersTab": "节点列表",
-    "topologyTab": "协作拓扑",
-    "boardTab": "共享黑板",
-    "locksTab": "文件写锁",
-    "pendingApprovals": "其他节点待审批",
-    "approveOnce": "允许一次",
-    "reject": "拒绝",
-    "openSession": "进入对话",
-    "forceRelease": "强制解锁",
-    "close": "关闭",
-    "cancel": "取消",
-    "submit": "确认创建",
-    "emptyNexus": "暂无活跃 Nexus，点击右上角「新建 Nexus」开始多智能体平级协作。"
+    "sectionTitle": "CLI 模型源",
+    "refresh": "重新检测并刷新",
+    "save": "保存并同步模型",
+    "reset": "恢复默认",
+    "test": "测试连通性"
   }
 }

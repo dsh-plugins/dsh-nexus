@@ -1,0 +1,199 @@
+import type { CapturedToolCall } from '../bridge/mcp-tool-bridge.js';
+import type { ReasoningBlock, StreamChunk, TextBlock, TokenUsage, ToolCallBlock } from './dsh-llm-types.js';
+
+type ActiveTextualBlock =
+  | { index: number; blockType: 'text'; text: string }
+  | { index: number; blockType: 'reasoning'; text: string };
+
+/**
+ * Push-to-pull StreamChunk AsyncIterable adhering strictly to DSH BlockAssembler invariants:
+ * - balanced block-start -> deltas -> block-end
+ * - optional usage immediately before terminal finish
+ * - idempotent terminal finish (at most once)
+ * - automatic EMPTY_RESPONSE guard if finishStop() sees zero emitted blocks
+ */
+export class StreamChunkChannel implements AsyncIterable<StreamChunk> {
+  private readonly queue: StreamChunk[] = [];
+  private waiter: (() => void) | undefined;
+  private ended = false;
+  private nextIndex = 0;
+  private activeBlock: ActiveTextualBlock | undefined;
+  private emittedBlockCount = 0;
+  private pendingUsage: TokenUsage | undefined;
+  private emittedToolCallCount = 0;
+
+  get hasEmittedToolCalls(): boolean {
+    return this.emittedToolCallCount > 0;
+  }
+
+  get hasEnded(): boolean {
+    return this.ended;
+  }
+
+  pushReasoningDelta(text: string): void {
+    if (this.ended || !text) return;
+    if (this.activeBlock && this.activeBlock.blockType !== 'reasoning') {
+      this.closeActiveBlock();
+    }
+    if (!this.activeBlock) {
+      const index = this.nextIndex++;
+      this.activeBlock = { index, blockType: 'reasoning', text: '' };
+      this.enqueue({ type: 'block-start', index, blockType: 'reasoning' });
+    }
+    this.activeBlock.text += text;
+    this.enqueue({ type: 'reasoning-delta', index: this.activeBlock.index, text });
+  }
+
+  pushTextDelta(text: string): void {
+    if (this.ended || !text) return;
+    if (this.activeBlock && this.activeBlock.blockType !== 'text') {
+      this.closeActiveBlock();
+    }
+    if (!this.activeBlock) {
+      const index = this.nextIndex++;
+      this.activeBlock = { index, blockType: 'text', text: '' };
+      this.enqueue({ type: 'block-start', index, blockType: 'text' });
+    }
+    this.activeBlock.text += text;
+    this.enqueue({ type: 'text-delta', index: this.activeBlock.index, text });
+  }
+
+  emitToolCalls(calls: readonly CapturedToolCall[]): void {
+    if (this.ended || calls.length === 0) return;
+    this.closeActiveBlock();
+    for (const call of calls) {
+      const index = this.nextIndex++;
+      const block: ToolCallBlock = {
+        type: 'tool-call',
+        id: call.id,
+        name: call.name,
+        arguments: call.arguments,
+      };
+      this.enqueue({ type: 'block-start', index, blockType: 'tool-call' });
+      this.enqueue({
+        type: 'tool-call-delta',
+        index,
+        id: call.id,
+        name: call.name,
+        argumentsDelta: call.arguments,
+      });
+      this.enqueue({ type: 'block-end', index, block });
+      this.emittedBlockCount += 1;
+      this.emittedToolCallCount += 1;
+    }
+  }
+
+  setUsage(usage: TokenUsage): void {
+    if (this.ended) return;
+    this.pendingUsage = {
+      inputTokens: Math.max(0, Math.trunc(usage.inputTokens)),
+      outputTokens: Math.max(0, Math.trunc(usage.outputTokens)),
+      ...(usage.totalTokens !== undefined ? { totalTokens: Math.max(0, Math.trunc(usage.totalTokens)) } : {}),
+      ...(usage.cacheReadTokens !== undefined
+        ? { cacheReadTokens: Math.max(0, Math.trunc(usage.cacheReadTokens)) }
+        : {}),
+      ...(usage.cacheWriteTokens !== undefined
+        ? { cacheWriteTokens: Math.max(0, Math.trunc(usage.cacheWriteTokens)) }
+        : {}),
+      ...(usage.reasoningTokens !== undefined
+        ? { reasoningTokens: Math.max(0, Math.trunc(usage.reasoningTokens)) }
+        : {}),
+    };
+  }
+
+  finishStop(): void {
+    if (this.ended) return;
+    this.closeActiveBlock();
+    if (this.emittedBlockCount === 0) {
+      this.finishError('EMPTY_RESPONSE', 'CLI model completed with no output content');
+      return;
+    }
+    this.flushUsage();
+    this.ended = true;
+    this.enqueue({ type: 'finish', reason: { kind: 'stop' } });
+  }
+
+  finishToolCalls(): void {
+    if (this.ended) return;
+    this.closeActiveBlock();
+    if (this.emittedToolCallCount === 0) {
+      this.finishError('EMPTY_RESPONSE', 'finishToolCalls called without any emitted tool calls');
+      return;
+    }
+    this.flushUsage();
+    this.ended = true;
+    this.enqueue({ type: 'finish', reason: { kind: 'tool-calls' } });
+  }
+
+  finishAborted(message = 'Request aborted by caller'): void {
+    if (this.ended) return;
+    this.closeActiveBlock();
+    this.flushUsage();
+    this.ended = true;
+    this.enqueue({
+      type: 'finish',
+      reason: {
+        kind: 'aborted',
+        failure: Object.freeze({ code: 'ABORTED', message: message.trim() || 'Request aborted by caller' }),
+      },
+    });
+  }
+
+  finishError(code: string, message: string): void {
+    if (this.ended) return;
+    this.closeActiveBlock();
+    this.flushUsage();
+    this.ended = true;
+    this.enqueue({
+      type: 'finish',
+      reason: {
+        kind: 'error',
+        failure: Object.freeze({
+          code: code.trim() || 'UNKNOWN',
+          message: message.trim() || 'CLI model request failed',
+        }),
+      },
+    });
+  }
+
+  private closeActiveBlock(): void {
+    if (!this.activeBlock) return;
+    const { index, blockType, text } = this.activeBlock;
+    this.activeBlock = undefined;
+    const block: TextBlock | ReasoningBlock = { type: blockType, text };
+    this.enqueue({ type: 'block-end', index, block });
+    this.emittedBlockCount += 1;
+  }
+
+  private flushUsage(): void {
+    if (!this.pendingUsage) return;
+    const usage = this.pendingUsage;
+    this.pendingUsage = undefined;
+    this.enqueue({ type: 'usage', usage });
+  }
+
+  private enqueue(chunk: StreamChunk): void {
+    this.queue.push(chunk);
+    const wake = this.waiter;
+    this.waiter = undefined;
+    wake?.();
+  }
+
+  async *[Symbol.asyncIterator](): AsyncIterator<StreamChunk> {
+    while (true) {
+      while (this.queue.length > 0) {
+        const next = this.queue.shift()!;
+        yield next;
+        if (next.type === 'finish') {
+          return;
+        }
+      }
+      if (this.ended) {
+        return;
+      }
+      await new Promise<void>((resolveWait) => {
+        this.waiter = resolveWait;
+      });
+    }
+  }
+}

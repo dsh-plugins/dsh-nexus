@@ -1,6 +1,0 @@
-# Nexus Claude Code 原生预设占位（由 @dsh-plugin/dsh-nexus CompositeAgentFactory 路由至 ClaudeCodeAdapter）
-- id: persona
-  name: '@deepseek-ai/dsh-persona'
-  config:
-    prefix: >-
-      External Claude Code peer agent managed by @dsh-plugin/dsh-nexus.

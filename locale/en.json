@@ -1,26 +1,13 @@
 {
   "meta": {
-    "title": "Nexus Peer Mesh",
-    "description": "Decentralized peer-mesh multi-agent orchestrator driving native DeepSeek, Codex, Antigravity, and Claude Code runtimes directly inside DSH."
+    "title": "CLI Providers (Codex / Claude Code / Antigravity)",
+    "description": "Register locally installed Codex, Claude Code, and Antigravity CLIs as native DSH LLM providers with live model and reasoning effort discovery, full compatibility with Standard & PTC modes, and zero external loader dependencies."
   },
   "ui": {
-    "panelTitle": "Nexus Mesh",
-    "newNexus": "New Nexus",
-    "addPeer": "Add Peer",
-    "forkPeer": "Fork Peer",
-    "refresh": "Refresh",
-    "peersTab": "Peers",
-    "topologyTab": "Topology",
-    "boardTab": "Blackboard",
-    "locksTab": "File Locks",
-    "pendingApprovals": "Pending peer approvals",
-    "approveOnce": "Allow once",
-    "reject": "Reject",
-    "openSession": "Open Session",
-    "forceRelease": "Force Unlock",
-    "close": "Close",
-    "cancel": "Cancel",
-    "submit": "Create",
-    "emptyNexus": "No active Nexus yet. Click New Nexus to start a peer mesh workspace."
+    "sectionTitle": "CLI Providers",
+    "refresh": "Re-detect & Refresh",
+    "save": "Save & Sync Models",
+    "reset": "Reset Defaults",
+    "test": "Test Connection"
   }
 }

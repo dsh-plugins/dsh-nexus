@@ -1,6 +1,0 @@
-# Nexus Codex 原生预设占位（由 @dsh-plugin/dsh-nexus CompositeAgentFactory 路由至 CodexAdapter）
-- id: persona
-  name: '@deepseek-ai/dsh-persona'
-  config:
-    prefix: >-
-      External Codex peer agent managed by @dsh-plugin/dsh-nexus.

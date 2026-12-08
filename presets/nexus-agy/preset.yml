@@ -1,3 +1,0 @@
-name: Nexus · Antigravity 原生
-description: 通过 agy acp 驱动 Google Antigravity，Hook + ACP 双层禁用原生 subagent/swarm，接入 dsh-nexus 平级协作总线。
-order: 52

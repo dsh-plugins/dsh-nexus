@@ -1,3 +1,0 @@
-name: Nexus · Claude Code 原生
-description: 复用本机已安装的 Claude Code CLI (stream-json stdio)，disallowedTools + can_use_tool 双层禁用原生子代理，接入 dsh-nexus 平级协作总线。
-order: 53

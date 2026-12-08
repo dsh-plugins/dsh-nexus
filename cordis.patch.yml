@@ -1,5 +1,3 @@
 - insert:
-    - id: dsh-nexus-loader-check
-      name: '@dsh-plugin/dsh-nexus/loader-check'
     - id: dsh-nexus
       name: '@dsh-plugin/dsh-nexus'

@@ -1,3 +1,0 @@
-name: Nexus · Codex 原生
-description: 通过 codex app-server --stdio 驱动 OpenAI Codex，禁用原生 spawn_agent，接入 dsh-nexus 平级协作总线。
-order: 51
