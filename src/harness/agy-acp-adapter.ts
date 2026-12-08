@@ -74,7 +74,7 @@ export class AgyAcpAdapter implements HarnessAdapter {
     try {
       const { stdout, stderr, displayPath } = await execCliFile(cmd, ['--version'], {
         env,
-        timeout: 4000,
+        timeout: 8000,
       });
       const versionLine = (stdout || stderr)
         .trim()

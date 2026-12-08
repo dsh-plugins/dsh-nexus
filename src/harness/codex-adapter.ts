@@ -59,7 +59,7 @@ export class CodexAdapter implements HarnessAdapter {
         [...execInfo.prefixArgs, '--version'],
         {
           env: process.env,
-          timeout: 4000,
+          timeout: 8000,
         },
       );
       const versionLine = (stdout || stderr)

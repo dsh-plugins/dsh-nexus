@@ -603,5 +603,82 @@ rl.on('line', async (line) => {
         }),
       TypeError,
     );
+
+    // Windows REG_SZ PATH with unexpanded %LOCALAPPDATA%\agy\bin resolves agy.EXE cleanly
+    const regSzEnv: NodeJS.ProcessEnv = {
+      Path: '%LOCALAPPDATA%\\agy\\bin;C:\\Windows\\System32',
+      PATHEXT: '.COM;.EXE;.BAT;.CMD',
+      LOCALAPPDATA: 'C:\\Users\\Administrator\\AppData\\Local',
+      USERPROFILE: 'C:\\Users\\Administrator',
+    };
+    const agyRegSzPlan = planCliInvocation('agy', ['--version'], {
+      platform: 'win32',
+      env: regSzEnv,
+      existsFile: (p) => p === 'C:\\Users\\Administrator\\AppData\\Local\\agy\\bin\\agy.EXE',
+    });
+    assert.deepEqual(agyRegSzPlan, {
+      command: 'C:\\Users\\Administrator\\AppData\\Local\\agy\\bin\\agy.EXE',
+      args: ['--version'],
+      displayPath: 'C:\\Users\\Administrator\\AppData\\Local\\agy\\bin\\agy.EXE',
+    });
+
+    // Windows stale GUI PATH without agy directory falls back to %LOCALAPPDATA%\agy\bin
+    const staleWinEnv: NodeJS.ProcessEnv = {
+      Path: 'C:\\Windows\\System32',
+      PATHEXT: '.COM;.EXE;.BAT;.CMD',
+      LOCALAPPDATA: 'C:\\Users\\Administrator\\AppData\\Local',
+      USERPROFILE: 'C:\\Users\\Administrator',
+    };
+    const agyFallbackPlan = planCliInvocation('agy', ['acp'], {
+      platform: 'win32',
+      env: staleWinEnv,
+      existsFile: (p) => p === 'C:\\Users\\Administrator\\AppData\\Local\\agy\\bin\\agy.EXE',
+    });
+    assert.deepEqual(agyFallbackPlan, {
+      command: 'C:\\Users\\Administrator\\AppData\\Local\\agy\\bin\\agy.EXE',
+      args: ['acp'],
+      displayPath: 'C:\\Users\\Administrator\\AppData\\Local\\agy\\bin\\agy.EXE',
+    });
+
+    // Explicit %VAR% override path expands environment variables, whereas missing explicit path does NOT fall back
+    const explicitExpandedPlan = planCliInvocation('%LOCALAPPDATA%\\agy\\bin\\agy.exe', ['--version'], {
+      platform: 'win32',
+      env: staleWinEnv,
+      existsFile: (p) => p === 'C:\\Users\\Administrator\\AppData\\Local\\agy\\bin\\agy.exe',
+    });
+    assert.equal(explicitExpandedPlan.command, 'C:\\Users\\Administrator\\AppData\\Local\\agy\\bin\\agy.exe');
+
+    const explicitMissingPlan = planCliInvocation('D:\\missing\\agy', ['--version'], {
+      platform: 'win32',
+      env: staleWinEnv,
+      existsFile: (p) => p === 'C:\\Users\\Administrator\\AppData\\Local\\agy\\bin\\agy.EXE',
+    });
+    assert.deepEqual(explicitMissingPlan, {
+      command: 'D:\\missing\\agy',
+      args: ['--version'],
+      displayPath: 'D:\\missing\\agy',
+    });
+
+    // POSIX GUI launcher PATH discovers ~/.local/bin/agy when present, otherwise preserves bare command for ENOENT
+    const posixFallbackPlan = planCliInvocation('agy', ['--version'], {
+      platform: 'linux',
+      env: { PATH: '/usr/bin:/bin', HOME: '/home/alice' },
+      existsFile: (p) => p === '/home/alice/.local/bin/agy',
+    });
+    assert.deepEqual(posixFallbackPlan, {
+      command: '/home/alice/.local/bin/agy',
+      args: ['--version'],
+      displayPath: '/home/alice/.local/bin/agy',
+    });
+    const posixMissingPlan = planCliInvocation('agy', ['--version'], {
+      platform: 'linux',
+      env: { PATH: '/usr/bin:/bin', HOME: '/home/alice' },
+      existsFile: () => false,
+    });
+    assert.deepEqual(posixMissingPlan, {
+      command: 'agy',
+      args: ['--version'],
+      displayPath: 'agy',
+    });
   });
 });

@@ -84,7 +84,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     try {
       const { stdout, stderr, displayPath } = await execCliFile(execInfo.command, ['--version'], {
         env: process.env,
-        timeout: 4000,
+        timeout: 8000,
       });
       const versionLine = (stdout || stderr)
         .trim()
