@@ -18,6 +18,7 @@ export type ForkMode = 'native' | 'cross-harness-seed';
 export type DeliveryMode = 'queue' | 'steer' | 'interrupt';
 export type TaskStatus = 'open' | 'claimed' | 'in_review' | 'done' | 'blocked';
 export type CanClosePeersPolicy = 'human-only' | 'any-peer';
+export type SessionSandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
 
 export const NEXUS_PRESET_IDS: Record<HarnessId, string> = {
   'dsh-native': 'nexus-dsh',
@@ -210,6 +211,7 @@ export interface QuestionItem {
 
 export interface NormalizedEventSink {
   emit(event: NormalizedEvent): void;
+  shouldAutoApprove?(): boolean;
   requestApproval(req: ApprovalDecisionRequest): Promise<'allowed-once' | 'rejected'>;
   requestUserQuestion?(questions: QuestionItem[]): Promise<Record<string, string[]>>;
   reportSubagentViolation?(toolName: string): Promise<void>;
@@ -237,6 +239,7 @@ export interface HarnessLaunchSpec {
   readonly cwd: string;
   readonly model?: string;
   readonly reasoningEffort?: string;
+  readonly sandboxMode?: SessionSandboxMode;
   /** one-shot fork 为保持前缀缓存命中率可传空字符串，由首条用户消息追加任务。 */
   readonly systemInstructions: string;
   readonly mcpEndpoint: {

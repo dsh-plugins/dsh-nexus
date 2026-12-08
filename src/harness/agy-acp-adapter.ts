@@ -945,6 +945,16 @@ class AgyAcpSession implements HarnessSession {
           }
         }
 
+        if (this.sink.shouldAutoApprove?.()) {
+          const allowOnce =
+            allowOpts.find((o) => asRecord(o).kind === 'allow_once') ?? allowOpts[0];
+          const allowId = getAcpOptionId(allowOnce);
+          this.rpc?.replyResult(id, {
+            outcome: allowId ? { outcome: 'selected', optionId: allowId } : { outcome: 'cancelled' },
+          });
+          return;
+        }
+
         // 若存在多个 allow 类选项，桥接到 ctx.userQuestions 让人类选定精确 optionId；
         // 若后台无活跃前端回答者（NO_PROVIDER）或提问异常，优雅降级到 requestApproval + 全局横幅审批。
         if (allowOpts.length > 1 && this.sink.requestUserQuestion) {

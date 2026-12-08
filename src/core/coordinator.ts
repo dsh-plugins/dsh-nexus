@@ -1153,6 +1153,7 @@ export class NexusCoordinator {
     ) => Promise<'allowed-once' | 'rejected' | 'unavailable'>,
     requestHostQuestion?: NormalizedEventSink['requestUserQuestion'],
     getAbortSignal?: () => AbortSignal | undefined,
+    shouldAutoApprove?: () => boolean,
   ): NormalizedEventSink {
     let lastTurnAnswer = '';
     return {
@@ -1189,10 +1190,15 @@ export class NexusCoordinator {
         forwardEvent(event);
       },
 
+      ...(shouldAutoApprove ? { shouldAutoApprove } : {}),
+
       requestApproval: async (req) => {
         const signal = req.signal ?? getAbortSignal?.();
         if (signal?.aborted) {
           return 'rejected';
+        }
+        if (shouldAutoApprove?.()) {
+          return 'allowed-once';
         }
 
         const approvalId = `appr-${randomUUID().slice(0, 10)}`;

@@ -1,5 +1,6 @@
 import type { CordisContext } from '@dsh-plugin/dsh-loader';
 import type { SessionEventLike } from '../protocol/messages.js';
+import type { SessionSandboxMode } from '../protocol/types.js';
 
 export interface DshSessionLike {
   readonly id: string;
@@ -107,6 +108,10 @@ export interface DshAgentRegistryLike {
 }
 
 export interface DshApprovalServiceLike {
+  readonly config?: {
+    readonly policy?: 'ask' | 'never';
+  };
+  overrideOf?(session: DshSessionLike): 'ask' | 'never' | undefined;
   request(req: {
     agent: DshAgentLike;
     toolName: string;
@@ -114,6 +119,16 @@ export interface DshApprovalServiceLike {
     reason?: string;
     signal?: AbortSignal;
   }): Promise<'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'>;
+}
+
+export interface DshPermissionPresetsServiceLike {
+  current?(session: DshSessionLike): string;
+}
+
+export interface DshSandboxPolicyServiceLike {
+  readonly defaultMode?: SessionSandboxMode;
+  resolve?(request?: { session?: DshSessionLike }): { mode?: SessionSandboxMode };
+  overrideOf?(session: DshSessionLike): SessionSandboxMode | undefined;
 }
 
 export interface DshUserQuestionAnswerItem {

@@ -19,7 +19,11 @@ import {
   jsonSchemaToDshParameterSpec,
 } from '../src/host/index.js';
 import { installCompositeAgentFactory } from '../src/host/composite-factory.js';
-import { ExternalHarnessAgent, getSessionEvents } from '../src/host/external-agent.js';
+import {
+  ExternalHarnessAgent,
+  getSessionEvents,
+  resolveExternalPermissionState,
+} from '../src/host/external-agent.js';
 import { registerNexusHttp } from '../src/host/http.js';
 import { registerNexusPresets } from '../src/host/presets.js';
 import { registerNexusProjection } from '../src/host/projection.js';
@@ -2028,6 +2032,314 @@ describe('DSH 0.2.2 AgentFactory 代理、snapshotEvents、persistence.open 与�
       assert.equal(explicitForkRes.body.peer.reasoningEffort, 'xhigh');
     } finally {
       disposeHttp();
+      await coordinator.dispose();
+      messageBus.dispose();
+    }
+  });
+
+  it('resolveExternalPermissionState & ExternalHarnessAgent auto-approve under danger-full-access without hitting approval never rejection and respect mid-session downgrades', async () => {
+    const makeSession = (events: Array<{ type: string; seq: number; data?: Record<string, unknown> }>): DshSessionLike => ({
+      id: 'perm-sess',
+      seq: events.length,
+      snapshotEvents: () => events,
+      header: { id: 'perm-sess', cwd: '/tmp' },
+      append: (type, data) => {
+        events.push({ type, seq: events.length, data });
+        return { seq: events.length };
+      },
+    });
+    const loaderWith = (services: Record<string, unknown>): HostAPI =>
+      ({
+        services: { get: (k: string) => services[k] },
+        patch: { method: () => ({ dispose() {} }) },
+      }) as unknown as HostAPI;
+
+    // 1. Live service truth table
+    assert.deepEqual(
+      resolveExternalPermissionState(
+        loaderWith({
+          permissionPresets: { current: () => 'danger-full-access' },
+          sandboxPolicy: { resolve: () => ({ mode: 'danger-full-access' }) },
+          approval: { overrideOf: () => 'never', config: { policy: 'ask' } },
+        }),
+        makeSession([]),
+      ),
+      {
+        preset: 'danger-full-access',
+        sandboxMode: 'danger-full-access',
+        approvalPolicy: 'never',
+        autoApprove: true,
+      },
+    );
+
+    assert.equal(
+      resolveExternalPermissionState(
+        loaderWith({
+          permissionPresets: { current: () => 'workspace-write' },
+          sandboxPolicy: { resolve: () => ({ mode: 'workspace-write' }) },
+          approval: { overrideOf: () => 'ask' },
+        }),
+        makeSession([]),
+      ).autoApprove,
+      false,
+    );
+
+    assert.equal(
+      resolveExternalPermissionState(
+        loaderWith({
+          permissionPresets: { current: () => 'auto' },
+          sandboxPolicy: { resolve: () => ({ mode: 'danger-full-access' }) },
+          approval: { overrideOf: () => 'ask' },
+        }),
+        makeSession([]),
+      ).autoApprove,
+      false,
+    );
+
+    assert.equal(
+      resolveExternalPermissionState(
+        loaderWith({
+          sandboxPolicy: { resolve: () => ({ mode: 'read-only' }) },
+          approval: { overrideOf: () => 'never' },
+        }),
+        makeSession([]),
+      ).autoApprove,
+      false,
+    );
+
+    assert.equal(
+      resolveExternalPermissionState(
+        loaderWith({
+          permissionPresets: { current: () => 'custom' },
+          sandboxPolicy: { resolve: () => ({ mode: 'danger-full-access' }) },
+          approval: { overrideOf: () => 'ask' },
+        }),
+        makeSession([]),
+      ).autoApprove,
+      false,
+    );
+
+    assert.equal(
+      resolveExternalPermissionState(loaderWith({}), makeSession([])).autoApprove,
+      false,
+    );
+
+    // 2. Event-log fallback when projection services throw or are absent
+    const fallbackEvents = [
+      { type: 'permission/preset', seq: 0, data: { preset: 'danger-full-access' } },
+      { type: 'sandbox/mode', seq: 1, data: { mode: 'danger-full-access' } },
+      { type: 'approval/policy', seq: 2, data: { policy: 'never' } },
+    ];
+    assert.deepEqual(
+      resolveExternalPermissionState(
+        loaderWith({
+          permissionPresets: {
+            current: () => {
+              throw new Error('projection not ready');
+            },
+          },
+        }),
+        makeSession(fallbackEvents),
+      ),
+      {
+        preset: 'danger-full-access',
+        sandboxMode: 'danger-full-access',
+        approvalPolicy: 'never',
+        autoApprove: true,
+      },
+    );
+
+    // 3. Full ExternalHarnessAgent flow: danger-full-access -> auto-allow even if approval.request returns 'rejected';
+    //    then mid-session switch to workspace-write + ask -> calls approval.request normally
+    let capturedSpec: any;
+    let capturedSink: any;
+    const extAdapter: HarnessAdapter = {
+      id: 'agy-acp',
+      capabilities: {
+        supportsStreaming: true,
+        supportsReasoningStream: false,
+        supportsNativeTools: true,
+        supportsHttpMcp: true,
+        supportsSteerInTurn: false,
+        supportsSessionResume: false,
+        supportsNativeFork: false,
+        subagentBlockerMode: 'hook-and-permission',
+      },
+      probeAvailability: async () => ({ harness: 'agy-acp', available: true, diagnostics: {} }),
+      listModels: async () => [],
+      openSession: async (spec, sink): Promise<HarnessSession> => {
+        capturedSpec = spec;
+        capturedSink = sink;
+        return {
+          peerId: spec.peerId,
+          nativeHandle: 'agy-h1',
+          sendPrompt: async () => {},
+          cancelTurn: async () => {},
+          dispose: async () => {},
+        };
+      },
+    };
+
+    const { coordinator, messageBus } = createTestCoordinator(
+      'ext-perm-agent',
+      new Map<any, HarnessAdapter>([
+        ['dsh-native', new DshNativeAdapter()],
+        ['agy-acp', extAdapter],
+      ]),
+    );
+
+    const sessionEvents: Array<{ type: string; seq: number; data?: Record<string, unknown> }> = [
+      { type: 'permission/preset', seq: 0, data: { preset: 'danger-full-access' } },
+      { type: 'sandbox/mode', seq: 1, data: { mode: 'danger-full-access' } },
+      { type: 'approval/policy', seq: 2, data: { policy: 'never' } },
+    ];
+    let liveSession: DshSessionLike | undefined;
+    let hostApprovalCalls = 0;
+
+    const makeNativeAgent = (id: string) => ({
+      id,
+      options: {},
+      session: {
+        id,
+        seq: 0,
+        snapshotEvents: () => [],
+        header: { id, cwd: '/tmp' },
+        append: () => ({ seq: 0 }),
+      },
+      inbox: {},
+      status: 'idle' as const,
+      ctx: {} as HostCordisContext,
+      cancel: () => {},
+      whenIdle: async () => {},
+      runMaintenance: async <T>(t: (s: AbortSignal) => Promise<T>) => t(new AbortController().signal),
+      send: () => {},
+      followup: () => {},
+      steer: () => {},
+      inject: () => {},
+    });
+
+    const baseFactory: DshAgentFactoryLike = {
+      async createAgent(_ownerCtx, opts) {
+        return { agent: makeNativeAgent(String(opts.sessionId)), dispose: async () => {} };
+      },
+      async resume() {
+        throw new Error('unused');
+      },
+    };
+
+    const agentsSvc: Record<string, unknown> = {
+      factory: { target: baseFactory },
+      setFactory: (f: DshAgentFactoryLike) => {
+        agentsSvc.factory = { target: f };
+        return () => {};
+      },
+      enter: () => () => {},
+      announce: async () => {},
+      create: async (opts: Record<string, unknown>) => {
+        const raw = agentsSvc.factory as { target?: DshAgentFactoryLike } | DshAgentFactoryLike;
+        const target = raw && 'target' in raw && raw.target ? raw.target : (raw as DshAgentFactoryLike);
+        return target.createAgent({} as HostCordisContext, opts);
+      },
+      resume: async () => {
+        throw new Error('not needed');
+      },
+      get: () => undefined,
+      list: () => [],
+    };
+
+    const services: Record<string, unknown> = {
+      agents: agentsSvc,
+      sessions: {
+        prepare: (id?: string) => {
+          const sess: DshSessionLike = {
+            id: id ?? 'peer-ext',
+            seq: sessionEvents.length,
+            snapshotEvents: () => sessionEvents,
+            header: { id: id ?? 'peer-ext', cwd: '/tmp', agentPreset: 'nexus-agy' },
+            append: (type, data) => {
+              sessionEvents.push({ type, seq: sessionEvents.length, data });
+              return { seq: sessionEvents.length };
+            },
+          };
+          liveSession = sess;
+          return sess;
+        },
+        enter: () => () => {},
+        announce: () => {},
+        flush: async () => true,
+        get: () => liveSession,
+        list: () => (liveSession ? [liveSession] : []),
+      },
+      approval: {
+        overrideOf: (sess: DshSessionLike) => {
+          const latest = [...(sess.snapshotEvents?.() ?? [])]
+            .reverse()
+            .find((e) => e.type === 'approval/policy');
+          return latest?.data?.policy as 'ask' | 'never' | undefined;
+        },
+        request: async () => {
+          hostApprovalCalls += 1;
+          return hostApprovalCalls === 1 ? 'allowed-once' : 'rejected';
+        },
+      },
+    };
+    const fakeLoader = loaderWith(services);
+
+    const uninstall = installCompositeAgentFactory({
+      ctx: { on: () => () => {}, emit: () => {} } as HostCordisContext,
+      loader: fakeLoader,
+      coordinator,
+      adapters: new Map<any, HarnessAdapter>([
+        ['dsh-native', new DshNativeAdapter()],
+        ['agy-acp', extAdapter],
+      ]),
+      log: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+
+    try {
+      const { nexus, initialPeer } = await coordinator.createNexus({
+        name: 'ExtPermMesh',
+        cwd: '/tmp',
+        initialPeer: { alias: 'lead', harness: 'dsh-native', role: 'lead' },
+      });
+      const extPeer = await coordinator.spawnPeer(initialPeer.peerId, nexus.id, {
+        alias: 'arch',
+        harness: 'agy-acp',
+        role: 'arch',
+      });
+      assert.ok(extPeer.peerId);
+      const created = await (services.agents as any).create({
+        sessionId: extPeer.peerId,
+        meta: { cwd: '/tmp', agentPreset: 'nexus-agy' },
+      });
+      await created.agent.sendPrompt({ text: 'probe', sourceKind: 'user-rpc' });
+      await created.agent.whenIdle();
+
+      assert.equal(capturedSpec?.sandboxMode, 'danger-full-access');
+      assert.equal(capturedSink?.shouldAutoApprove?.(), true);
+
+      const firstDecision = await capturedSink.requestApproval({ toolName: 'run_command' });
+      assert.equal(firstDecision, 'allowed-once');
+      assert.equal(hostApprovalCalls, 0);
+      assert.equal(coordinator.listPendingApprovals(nexus.id).length, 0);
+      assert.notEqual(
+        coordinator.getNexus(nexus.id)?.peers.find((p) => p.peerId === extPeer.peerId)?.status,
+        'waiting_approval',
+      );
+
+      // Downgrade permission mid-session to standard workspace-write + ask
+      liveSession!.append('permission/preset', { preset: 'workspace-write' });
+      liveSession!.append('sandbox/mode', { mode: 'workspace-write' });
+      liveSession!.append('approval/policy', { policy: 'ask' });
+
+      assert.equal(capturedSink?.shouldAutoApprove?.(), false);
+      const secondDecision = await capturedSink.requestApproval({ toolName: 'run_command' });
+      assert.equal(secondDecision, 'allowed-once');
+      assert.equal(hostApprovalCalls, 1);
+
+      await created.dispose();
+    } finally {
+      uninstall();
       await coordinator.dispose();
       messageBus.dispose();
     }

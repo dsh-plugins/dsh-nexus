@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AtomicJsonStore } from '../src/core/atomic-json-store.js';
@@ -1484,6 +1485,336 @@ rl.on('line', (line) => {
       } else {
         process.env.DSHN_CLAUDE_MODELS_TRACE = prevTrace;
       }
+      await ledger.terminateAll();
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
+
+  it('external adapters honor shouldAutoApprove() and sandboxMode while still enforcing subagent block and file write leases', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dshn-ext-autoapprove-'));
+    const store = new AtomicJsonStore(dir);
+    const ledger = new ProcessLedger(store, { info: () => {}, warn: () => {}, error: () => {} });
+    const leaseManager = new FileLeaseManager();
+
+    // Ephemeral lease-check HTTP server for AGY ACP write check
+    const leaseServer = createServer(async (req, res) => {
+      if (req.url === '/internal/lease-check' && req.method === 'POST') {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(c as Buffer);
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { path?: string };
+        const denied = typeof body.path === 'string' && body.path.includes('blocked.txt');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(denied ? { allowed: false, reason: '写锁被其他节点持有' } : { allowed: true }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolveListen) => leaseServer.listen(0, '127.0.0.1', resolveListen));
+    const leasePort = (leaseServer.address() as { port: number }).port;
+
+    const agyTraceFile = join(dir, 'agy-auto-trace.jsonl');
+    const agyMockScript = `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+
+const trace = (obj) => appendFileSync(process.env.DSHN_AGY_AUTO_TRACE, JSON.stringify(obj) + '\\n');
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+let activePromptId = null;
+
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+    return;
+  }
+  if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-auto-1' } });
+    return;
+  }
+  if (msg.method === 'session/prompt') {
+    activePromptId = msg.id;
+    send({
+      jsonrpc: '2.0',
+      id: 'req-cmd',
+      method: 'session/request_permission',
+      params: {
+        sessionId: 'agy-auto-1',
+        toolCall: { toolCallId: 'c1', title: 'run_command', kind: 'execute', rawInput: { CommandLine: 'pwd' } },
+        options: [
+          { optionId: 'allow-once', kind: 'allow_once', name: 'Allow once' },
+          { optionId: 'allow-always', kind: 'allow_always', name: 'Always allow' },
+          { optionId: 'reject-once', kind: 'reject_once', name: 'Reject' },
+        ],
+      },
+    });
+    return;
+  }
+  if (msg.id === 'req-cmd') {
+    trace({ req: 'req-cmd', outcome: msg.result?.outcome });
+    send({
+      jsonrpc: '2.0',
+      id: 'req-subagent',
+      method: 'session/request_permission',
+      params: {
+        sessionId: 'agy-auto-1',
+        toolCall: { toolCallId: 'c2', title: 'invoke_subagent', kind: 'execute', rawInput: {} },
+        options: [
+          { optionId: 'allow-once', kind: 'allow_once', name: 'Allow once' },
+          { optionId: 'reject-once', kind: 'reject_once', name: 'Reject' },
+        ],
+      },
+    });
+    return;
+  }
+  if (msg.id === 'req-subagent') {
+    trace({ req: 'req-subagent', outcome: msg.result?.outcome });
+    send({
+      jsonrpc: '2.0',
+      id: 'req-write',
+      method: 'session/request_permission',
+      params: {
+        sessionId: 'agy-auto-1',
+        toolCall: {
+          toolCallId: 'c3',
+          title: 'write_to_file',
+          kind: 'edit',
+          rawInput: { TargetFile: 'blocked.txt' },
+        },
+        options: [
+          { optionId: 'allow-once', kind: 'allow_once', name: 'Allow once' },
+          { optionId: 'reject-once', kind: 'reject_once', name: 'Reject' },
+        ],
+      },
+    });
+    return;
+  }
+  if (msg.id === 'req-write') {
+    trace({ req: 'req-write', outcome: msg.result?.outcome });
+    send({ jsonrpc: '2.0', id: activePromptId, result: { stopReason: 'end_turn' } });
+  }
+});
+`;
+
+    const codexTraceFile = join(dir, 'codex-auto-trace.jsonl');
+    const codexMockScript = `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+
+const trace = (obj) => appendFileSync(process.env.DSHN_CODEX_AUTO_TRACE, JSON.stringify(obj) + '\\n');
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { serverInfo: { name: 'mock-codex' } } });
+    return;
+  }
+  if (msg.method === 'thread/start') {
+    trace({ method: 'thread/start', sandbox: msg.params?.sandbox });
+    send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'th-auto' } } });
+    return;
+  }
+  if (msg.method === 'thread/name/set') {
+    send({ jsonrpc: '2.0', id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === 'turn/start') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: 't1' } } });
+    send({
+      jsonrpc: '2.0',
+      id: 'codex-cmd-1',
+      method: 'item/commandExecution/requestApproval',
+      params: { command: 'ls -la', itemId: 'i1' },
+    });
+    return;
+  }
+  if (msg.id === 'codex-cmd-1') {
+    trace({ req: 'codex-cmd-1', result: msg.result });
+    send({ jsonrpc: '2.0', method: 'turn/completed', params: { turnId: 't1', status: 'completed' } });
+  }
+});
+`;
+
+    const claudeTraceFile = join(dir, 'claude-auto-trace.jsonl');
+    const claudeMockScript = `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+
+const trace = (obj) => appendFileSync(process.env.DSHN_CLAUDE_AUTO_TRACE, JSON.stringify(obj) + '\\n');
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === 'control_request' && msg.request?.subtype === 'initialize') {
+    send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { models: [] } } });
+    return;
+  }
+  if (msg.type === 'user') {
+    send({
+      type: 'control_request',
+      request_id: 'cl-bash',
+      request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'pwd' }, tool_use_id: 'u1' },
+    });
+    return;
+  }
+  if (msg.type === 'control_response') {
+    const id = msg.response?.request_id;
+    trace({ id, response: msg.response?.response });
+    if (id === 'cl-bash') {
+      send({
+        type: 'control_request',
+        request_id: 'cl-agent',
+        request: { subtype: 'can_use_tool', tool_name: 'Agent', input: { prompt: 'sub' }, tool_use_id: 'u2' },
+      });
+    } else if (id === 'cl-agent') {
+      send({
+        type: 'control_request',
+        request_id: 'cl-write',
+        request: { subtype: 'can_use_tool', tool_name: 'Write', input: { file_path: 'blocked.txt', content: 'x' }, tool_use_id: 'u3' },
+      });
+    } else if (id === 'cl-write') {
+      send({ type: 'result', subtype: 'success', is_error: false, result: 'done' });
+    }
+  }
+});
+`;
+
+    try {
+      leaseManager.acquire({
+        nexusId: 'nx-auto',
+        cwd: dir,
+        peerId: 'other-peer',
+        alias: 'other',
+        path: 'blocked.txt',
+        ttlSec: 600,
+      });
+
+      const agyBin = await writeExecutable(dir, 'mock-agy-auto', agyMockScript);
+      const codexBin = await writeExecutable(dir, 'mock-codex-auto', codexMockScript);
+      const claudeBin = await writeExecutable(dir, 'mock-claude-auto', claudeMockScript);
+
+      let approvalCalls = 0;
+      let questionCalls = 0;
+      let violations = 0;
+
+      const sink: NormalizedEventSink = {
+        emit: () => {},
+        shouldAutoApprove: () => true,
+        requestApproval: async () => {
+          approvalCalls += 1;
+          return 'rejected';
+        },
+        requestUserQuestion: async () => {
+          questionCalls += 1;
+          return {};
+        },
+        reportSubagentViolation: async () => {
+          violations += 1;
+        },
+      };
+
+      const spec = {
+        nexusId: 'nx-auto',
+        peerId: 'peer-auto',
+        alias: 'auto-peer',
+        cwd: dir,
+        sandboxMode: 'danger-full-access' as const,
+        systemInstructions: '',
+        mcpEndpoint: {
+          url: `http://127.0.0.1:${leasePort}/mcp`,
+          leaseCheckUrl: `http://127.0.0.1:${leasePort}/internal/lease-check`,
+          callerToken: 'tok',
+        },
+      };
+
+      // 1. AGY ACP
+      const agyAdapter = new AgyAcpAdapter({
+        processLedger: ledger,
+        managedStateDir: join(dir, 'managed'),
+        getExecutableOverride: () => agyBin,
+        getEnvOverride: () => ({ DSHN_AGY_AUTO_TRACE: agyTraceFile }),
+      });
+      const agySess = await agyAdapter.openSession(spec, sink);
+      await agySess.sendPrompt({ text: 'test', sourceKind: 'user-rpc' }, new AbortController().signal);
+      await agySess.dispose();
+
+      const agyTrace = (await readFile(agyTraceFile, 'utf8'))
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l) as { req: string; outcome: { outcome?: string; optionId?: string } });
+      assert.deepEqual(agyTrace.find((t) => t.req === 'req-cmd')?.outcome, {
+        outcome: 'selected',
+        optionId: 'allow-once',
+      });
+      assert.deepEqual(agyTrace.find((t) => t.req === 'req-subagent')?.outcome, {
+        outcome: 'selected',
+        optionId: 'reject-once',
+      });
+      assert.deepEqual(agyTrace.find((t) => t.req === 'req-write')?.outcome, {
+        outcome: 'selected',
+        optionId: 'reject-once',
+      });
+
+      // 2. Codex
+      const prevCodexTrace = process.env.DSHN_CODEX_AUTO_TRACE;
+      process.env.DSHN_CODEX_AUTO_TRACE = codexTraceFile;
+      try {
+        const codexAdapter = new CodexAdapter({
+          processLedger: ledger,
+          getExecutableOverride: () => codexBin,
+        });
+        const codexSess = await codexAdapter.openSession(spec, sink);
+        await codexSess.sendPrompt({ text: 'test', sourceKind: 'user-rpc' }, new AbortController().signal);
+        await codexSess.dispose();
+      } finally {
+        if (prevCodexTrace === undefined) delete process.env.DSHN_CODEX_AUTO_TRACE;
+        else process.env.DSHN_CODEX_AUTO_TRACE = prevCodexTrace;
+      }
+
+      const codexTrace = (await readFile(codexTraceFile, 'utf8'))
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l) as { method?: string; sandbox?: string; req?: string; result?: { decision?: string } });
+      assert.equal(codexTrace.find((t) => t.method === 'thread/start')?.sandbox, 'danger-full-access');
+      assert.deepEqual(codexTrace.find((t) => t.req === 'codex-cmd-1')?.result, { decision: 'accept' });
+
+      // 3. Claude Code
+      const prevClaudeTrace = process.env.DSHN_CLAUDE_AUTO_TRACE;
+      process.env.DSHN_CLAUDE_AUTO_TRACE = claudeTraceFile;
+      try {
+        const claudeAdapter = new ClaudeCodeAdapter({
+          processLedger: ledger,
+          leaseManager,
+          getExecutableOverride: () => claudeBin,
+        });
+        const claudeSess = await claudeAdapter.openSession(spec, sink);
+        await claudeSess.sendPrompt({ text: 'test', sourceKind: 'user-rpc' }, new AbortController().signal);
+        await claudeSess.dispose();
+      } finally {
+        if (prevClaudeTrace === undefined) delete process.env.DSHN_CLAUDE_AUTO_TRACE;
+        else process.env.DSHN_CLAUDE_AUTO_TRACE = prevClaudeTrace;
+      }
+
+      const claudeTrace = (await readFile(claudeTraceFile, 'utf8'))
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l) as { id: string; response?: { behavior?: string } });
+      assert.equal(claudeTrace.find((t) => t.id === 'cl-bash')?.response?.behavior, 'allow');
+      assert.equal(claudeTrace.find((t) => t.id === 'cl-agent')?.response?.behavior, 'deny');
+      assert.equal(claudeTrace.find((t) => t.id === 'cl-write')?.response?.behavior, 'deny');
+
+      assert.equal(approvalCalls, 0);
+      assert.equal(questionCalls, 0);
+      assert.equal(violations, 2);
+    } finally {
+      leaseServer.close();
       await ledger.terminateAll();
       await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }

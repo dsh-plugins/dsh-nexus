@@ -815,6 +815,10 @@ class ClaudeHarnessSession implements HarnessSession {
       return { behavior: 'allow', updatedInput: { ...toolInput, answers } };
     }
 
+    if (this.sink.shouldAutoApprove?.()) {
+      return { behavior: 'allow', updatedInput: toolInput };
+    }
+
     const outcome = await this.sink.requestApproval({
       toolName,
       callId: toolUseId,

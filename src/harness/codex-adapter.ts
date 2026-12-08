@@ -447,7 +447,7 @@ class CodexHarnessSession implements HarnessSession {
           threadId: mode.sourceThreadId,
           cwd: this.spec.cwd,
           approvalPolicy: 'on-request',
-          sandbox: 'workspace-write',
+          sandbox: this.spec.sandboxMode ?? 'workspace-write',
           ...(this.spec.model ? { model: this.spec.model } : {}),
           config: codexConfigOverrides,
         });
@@ -456,7 +456,7 @@ class CodexHarnessSession implements HarnessSession {
           threadId: mode.threadId,
           cwd: this.spec.cwd,
           approvalPolicy: 'on-request',
-          sandbox: 'workspace-write',
+          sandbox: this.spec.sandboxMode ?? 'workspace-write',
           ...(this.spec.model ? { model: this.spec.model } : {}),
           config: codexConfigOverrides,
         });
@@ -466,7 +466,7 @@ class CodexHarnessSession implements HarnessSession {
           threadSource: 'user',
           cwd: this.spec.cwd,
           approvalPolicy: 'on-request',
-          sandbox: 'workspace-write',
+          sandbox: this.spec.sandboxMode ?? 'workspace-write',
           ...(this.spec.model ? { model: this.spec.model } : {}),
           ...(this.spec.systemInstructions ? { developerInstructions: this.spec.systemInstructions } : {}),
           config: codexConfigOverrides,
@@ -763,6 +763,10 @@ class CodexHarnessSession implements HarnessSession {
   ): Promise<void> {
     try {
       if (method === 'item/commandExecution/requestApproval') {
+        if (this.sink.shouldAutoApprove?.()) {
+          this.rpc?.replyResult(id, { decision: 'accept' });
+          return;
+        }
         const cmd = typeof params.command === 'string' ? params.command : '执行终端命令';
         const itemId = typeof params.itemId === 'string' ? params.itemId : undefined;
         const outcome = await this.sink.requestApproval({
@@ -775,6 +779,10 @@ class CodexHarnessSession implements HarnessSession {
       }
 
       if (method === 'item/fileChange/requestApproval') {
+        if (this.sink.shouldAutoApprove?.()) {
+          this.rpc?.replyResult(id, { decision: 'accept' });
+          return;
+        }
         const itemId = typeof params.itemId === 'string' ? params.itemId : undefined;
         const reason = typeof params.reason === 'string' ? params.reason : '修改工作区文件';
         const outcome = await this.sink.requestApproval({
@@ -787,6 +795,13 @@ class CodexHarnessSession implements HarnessSession {
       }
 
       if (method === 'item/permissions/requestApproval') {
+        if (this.sink.shouldAutoApprove?.()) {
+          this.rpc?.replyResult(id, {
+            permissions: params.permissions ?? {},
+            scope: 'turn',
+          });
+          return;
+        }
         const outcome = await this.sink.requestApproval({
           toolName: 'codex_permissions',
           reason: typeof params.reason === 'string' ? params.reason : '申请扩展权限',
@@ -801,6 +816,10 @@ class CodexHarnessSession implements HarnessSession {
       if (method === 'mcpServer/elicitation/request') {
         const serverName = typeof params.serverName === 'string' ? params.serverName : '';
         if (serverName === 'dsh_nexus' || serverName === 'dsh-nexus') {
+          this.rpc?.replyResult(id, { action: 'accept' });
+          return;
+        }
+        if (this.sink.shouldAutoApprove?.()) {
           this.rpc?.replyResult(id, { action: 'accept' });
           return;
         }

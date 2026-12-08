@@ -8,11 +8,14 @@ import type {
   NexusRecord,
   NormalizedPrompt,
   PeerRecord,
+  SessionSandboxMode,
 } from '../protocol/types.js';
 import type {
   DshAgentLike,
   DshAgentOptions,
   DshApprovalServiceLike,
+  DshPermissionPresetsServiceLike,
+  DshSandboxPolicyServiceLike,
   DshSessionLike,
   DshSessionStoreLike,
   DshUserQuestionsServiceLike,
@@ -23,6 +26,118 @@ interface QueuedPromptItem {
   prompt: NormalizedPrompt;
   rawMessage: Record<string, unknown>;
   target: 'next-turn' | 'next-step';
+}
+
+export interface ExternalPermissionState {
+  preset?: string;
+  sandboxMode?: SessionSandboxMode;
+  approvalPolicy?: 'ask' | 'never';
+  autoApprove: boolean;
+}
+
+function isSandboxMode(val: unknown): val is SessionSandboxMode {
+  return val === 'read-only' || val === 'workspace-write' || val === 'danger-full-access';
+}
+
+function isApprovalPolicy(val: unknown): val is 'ask' | 'never' {
+  return val === 'ask' || val === 'never';
+}
+
+/**
+ * 实时解析当前外部 Peer 会话在 DSH 中的权限策略（兼容 0.2.2/0.2.3+）：
+ * - DSH `danger-full-access`（「完全权限」）预设写入 `sandbox/mode: 'danger-full-access'` 与
+ *   `approval/policy: 'never'`；DSH `UserApproval.request()` 在 `'never'` 下会确定性返回 `'rejected'`；
+ * - 只有当 `preset === 'danger-full-access'` 或 `(sandboxMode === 'danger-full-access' && approvalPolicy !== 'ask')`
+ *   且 `preset !== 'auto'` 时返回 `autoApprove: true`，其余情形全部 fail-closed（`false`）。
+ */
+export function resolveExternalPermissionState(
+  loader: HostAPI,
+  session: DshSessionLike,
+): ExternalPermissionState {
+  let preset: string | undefined;
+  let sandboxMode: SessionSandboxMode | undefined;
+  let approvalPolicy: 'ask' | 'never' | undefined;
+
+  for (const ev of getSessionEvents(session)) {
+    const data = ev.data as Record<string, unknown> | undefined;
+    if (!data) continue;
+    if (ev.type === 'permission/preset' && typeof data.preset === 'string' && data.preset.trim()) {
+      preset = data.preset.trim();
+    } else if (ev.type === 'sandbox/mode' && isSandboxMode(data.mode)) {
+      sandboxMode = data.mode;
+    } else if (ev.type === 'approval/policy' && isApprovalPolicy(data.policy)) {
+      approvalPolicy = data.policy;
+    }
+  }
+
+  try {
+    const presetsSvc = loader.services.get('permissionPresets') as
+      | DshPermissionPresetsServiceLike
+      | undefined;
+    if (typeof presetsSvc?.current === 'function') {
+      const current = presetsSvc.current(session);
+      if (typeof current === 'string' && current.trim()) {
+        preset = current.trim();
+      }
+    }
+  } catch {
+    // 投影未就绪或可选服务不可用时回退事件流解析
+  }
+
+  try {
+    const sandboxSvc = loader.services.get('sandboxPolicy') as
+      | DshSandboxPolicyServiceLike
+      | undefined;
+    if (typeof sandboxSvc?.resolve === 'function') {
+      const resolvedMode = sandboxSvc.resolve({ session })?.mode;
+      if (isSandboxMode(resolvedMode)) {
+        sandboxMode = resolvedMode;
+      }
+    } else if (typeof sandboxSvc?.overrideOf === 'function') {
+      const overrideMode = sandboxSvc.overrideOf(session);
+      if (isSandboxMode(overrideMode)) {
+        sandboxMode = overrideMode;
+      } else if (!sandboxMode && isSandboxMode(sandboxSvc.defaultMode)) {
+        sandboxMode = sandboxSvc.defaultMode;
+      }
+    } else if (!sandboxMode && isSandboxMode(sandboxSvc?.defaultMode)) {
+      sandboxMode = sandboxSvc.defaultMode;
+    }
+  } catch {
+    // 回退已投影事件中的 sandboxMode
+  }
+
+  try {
+    const approvalSvc = loader.services.get('approval') as DshApprovalServiceLike | undefined;
+    if (typeof approvalSvc?.overrideOf === 'function') {
+      const overridePolicy = approvalSvc.overrideOf(session);
+      if (isApprovalPolicy(overridePolicy)) {
+        approvalPolicy = overridePolicy;
+      } else if (!approvalPolicy && isApprovalPolicy(approvalSvc.config?.policy)) {
+        approvalPolicy = approvalSvc.config.policy;
+      }
+    } else if (!approvalPolicy && isApprovalPolicy(approvalSvc?.config?.policy)) {
+      approvalPolicy = approvalSvc.config.policy;
+    }
+  } catch {
+    // 回退已投影事件中的 approvalPolicy
+  }
+
+  let autoApprove = false;
+  if (preset === 'auto') {
+    autoApprove = false;
+  } else if (preset === 'danger-full-access') {
+    autoApprove = true;
+  } else if (sandboxMode === 'danger-full-access' && approvalPolicy !== 'ask') {
+    autoApprove = true;
+  }
+
+  return {
+    ...(preset ? { preset } : {}),
+    ...(sandboxMode ? { sandboxMode } : {}),
+    ...(approvalPolicy ? { approvalPolicy } : {}),
+    autoApprove,
+  };
 }
 
 /**
@@ -309,12 +424,19 @@ export class ExternalHarnessAgent implements DshAgentLike, PeerRuntimeHost {
     if (this.openingPromise) return this.openingPromise;
 
     this.openingPromise = (async () => {
-      const spec = this.coordinator.buildLaunchSpec(this.nexus, this.peer);
+      const baseSpec = this.coordinator.buildLaunchSpec(this.nexus, this.peer);
+      const initialPerm = resolveExternalPermissionState(this.loader, this.session);
+      const spec = initialPerm.sandboxMode
+        ? { ...baseSpec, sandboxMode: initialPerm.sandboxMode }
+        : baseSpec;
       const sink = this.coordinator.createPeerSink(
         this.nexus,
         this.peer,
         (event) => this.translator.applyEvent(event),
         async (req) => {
+          if (resolveExternalPermissionState(this.loader, this.session).autoApprove) {
+            return 'allowed-once';
+          }
           // 源码级避坑：调用 ctx.approval.request 前必须确保处于 open turn。
           this.translator.ensureTurnAndStepOpen();
           const approval = this.loader.services.get('approval') as DshApprovalServiceLike | undefined;
@@ -373,6 +495,7 @@ export class ExternalHarnessAgent implements DshAgentLike, PeerRuntimeHost {
             }
           : undefined,
         () => this.activeAbort?.signal,
+        () => resolveExternalPermissionState(this.loader, this.session).autoApprove,
       );
 
       const session =
