@@ -59,7 +59,7 @@ export class AgyAcpAdapter implements HarnessAdapter {
   constructor(private readonly options: AgyAcpAdapterOptions) {}
 
   resolveExecutable(): string {
-    return this.options.getExecutableOverride?.()?.trim() || (process.platform === 'win32' ? 'agy.cmd' : 'agy');
+    return this.options.getExecutableOverride?.()?.trim() || 'agy';
   }
 
   buildEnv(): NodeJS.ProcessEnv {
@@ -71,18 +71,25 @@ export class AgyAcpAdapter implements HarnessAdapter {
 
   async probeAvailability(): Promise<HarnessAvailability> {
     const cmd = this.resolveExecutable();
+    const isOverride = Boolean(this.options.getExecutableOverride?.()?.trim());
     const env = this.buildEnv();
     const sshFlag = Boolean(env.SSH_CONNECTION);
     try {
-      const { stdout } = await execFileAsync(cmd, ['--version'], {
+      const { stdout, stderr } = await execFileAsync(cmd, ['--version'], {
         env,
         timeout: 4000,
-        shell: process.platform === 'win32',
+        shell: process.platform === 'win32' && !isOverride,
+        windowsHide: true,
       });
+      const versionLine = (stdout || stderr)
+        .trim()
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .find(Boolean);
       return {
         harness: this.id,
         available: true,
-        version: stdout.trim().split(/\r?\n/)[0],
+        ...(versionLine ? { version: versionLine } : {}),
         executablePath: cmd,
         diagnostics: {
           protocol: 'ACP JSON-RPC stdio',
@@ -291,7 +298,7 @@ class AgyAcpSession implements HarnessSession {
       cwd: this.spec.cwd,
       env: this.env,
       stdio: ['pipe', 'pipe', 'pipe'],
-      shell: process.platform === 'win32',
+      shell: process.platform === 'win32' && !this.options.getExecutableOverride?.()?.trim(),
       windowsHide: true,
     });
     this.child = child;

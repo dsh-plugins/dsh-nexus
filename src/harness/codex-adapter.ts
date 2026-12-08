@@ -1,7 +1,5 @@
-import { spawn, type ChildProcess } from 'node:child_process';
-import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import { dirname, resolve } from 'node:path';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { promisify } from 'node:util';
 import type { ProcessLedger } from '../core/process-ledger.js';
 import type {
   HarnessAdapter,
@@ -15,6 +13,8 @@ import type {
 } from '../protocol/types.js';
 import { LineRpcChannel, TailRingBuffer, type JsonRpcMessage } from './line-rpc.js';
 
+const execFileAsync = promisify(execFile);
+
 export interface CodexAdapterOptions {
   processLedger: ProcessLedger;
   getExecutableOverride?: () => string | undefined;
@@ -22,7 +22,8 @@ export interface CodexAdapterOptions {
 }
 
 /**
- * OpenAI Codex 原生适配器（驱动 `codex app-server --stdio`）：
+ * OpenAI Codex 原生适配器（驱动用户本机已安装的 `codex app-server --stdio`）：
+ * - 不内置或自动下载 Codex CLI，优先使用 `codexBin` 覆写或从 `PATH` 解析 `codex`；
  * - Layer 1: 注入 `-c features.multi_agent=false -c features.multi_agent_v2=false` 物理关闭内置子代理；
  * - Layer 2: 监听 `item/completed` 中的意外 `subAgentActivity` / `collab` 条目并记录违规告警；
  * - 原生 Fork: 调用 `thread/fork` RPC（携带 approvalPolicy/sandbox/mcpServers）；
@@ -44,35 +45,36 @@ export class CodexAdapter implements HarnessAdapter {
 
   constructor(private readonly options: CodexAdapterOptions) {}
 
-  resolveExecutable(): { command: string; prefixArgs: string[]; version?: string } {
+  resolveExecutable(): { command: string; prefixArgs: string[]; isOverride: boolean } {
     const override = this.options.getExecutableOverride?.()?.trim();
     if (override) {
-      return { command: override, prefixArgs: [] };
+      return { command: override, prefixArgs: [], isOverride: true };
     }
-    const req = createRequire(import.meta.url);
-    const pkgPath = req.resolve('@openai/codex/package.json');
-    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as {
-      version?: string;
-      bin?: string | Record<string, string>;
-    };
-    const binRel = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin?.codex;
-    if (!binRel) {
-      throw new Error('@openai/codex package.json 缺少 codex 可执行入口。');
-    }
-    return {
-      command: process.execPath,
-      prefixArgs: [resolve(dirname(pkgPath), binRel)],
-      version: pkg.version,
-    };
+    return { command: 'codex', prefixArgs: [], isOverride: false };
   }
 
   async probeAvailability(): Promise<HarnessAvailability> {
+    const execInfo = this.resolveExecutable();
     try {
-      const execInfo = this.resolveExecutable();
+      const { stdout, stderr } = await execFileAsync(
+        execInfo.command,
+        [...execInfo.prefixArgs, '--version'],
+        {
+          env: process.env,
+          timeout: 4000,
+          shell: process.platform === 'win32' && !execInfo.isOverride,
+          windowsHide: true,
+        },
+      );
+      const versionLine = (stdout || stderr)
+        .trim()
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .find(Boolean);
       return {
         harness: this.id,
         available: true,
-        version: execInfo.version,
+        ...(versionLine ? { version: versionLine } : {}),
         executablePath: execInfo.prefixArgs[0] ?? execInfo.command,
         diagnostics: { protocol: 'app-server --stdio (JSON-RPC v2)' },
       };
@@ -80,6 +82,7 @@ export class CodexAdapter implements HarnessAdapter {
       return {
         harness: this.id,
         available: false,
+        executablePath: execInfo.prefixArgs[0] ?? execInfo.command,
         diagnostics: { error: error instanceof Error ? error.message : String(error) },
       };
     }
@@ -121,7 +124,7 @@ class CodexHarnessSession implements HarnessSession {
   private turnWaiter?: { resolve: () => void; reject: (err: Error) => void };
 
   constructor(
-    private readonly execInfo: { command: string; prefixArgs: string[] },
+    private readonly execInfo: { command: string; prefixArgs: string[]; isOverride?: boolean },
     private readonly spec: HarnessLaunchSpec,
     private readonly sink: NormalizedEventSink,
     private readonly options: CodexAdapterOptions,
@@ -153,6 +156,7 @@ class CodexHarnessSession implements HarnessSession {
       cwd: this.spec.cwd,
       env: process.env,
       stdio: ['pipe', 'pipe', 'pipe'],
+      shell: process.platform === 'win32' && !this.execInfo.isOverride,
       windowsHide: true,
     });
     this.child = child;

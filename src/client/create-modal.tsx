@@ -1,7 +1,13 @@
 import * as React from 'react';
 import { Icon, Scrollbar } from '@dsh-plugin/dsh-loader/client';
 import type { HarnessAvailability, HarnessId, PeerLifecycle, PeerRecord } from '../protocol/types.js';
-import { createNexusApi, forkPeerApi, spawnPeerApi } from './api.js';
+import { apiRequest, createNexusApi, forkPeerApi, spawnPeerApi } from './api.js';
+import {
+  HARNESS_ORDER,
+  formatHarnessOptionLabel,
+  isHarnessSelectable,
+  resolveDefaultSelectableHarness,
+} from './client-helpers.js';
 
 export type ModalMode =
   | { kind: 'new-nexus' }
@@ -26,7 +32,38 @@ export function NexusActionModal({
   const [name, setName] = React.useState('Nexus 协作组');
   const [cwd, setCwd] = React.useState('');
   const [alias, setAlias] = React.useState(mode.kind === 'fork-peer' ? 'fork-branch' : 'arch');
-  const [harness, setHarness] = React.useState<HarnessId>('dsh-native');
+  const [liveHarnesses, setLiveHarnesses] = React.useState<HarnessAvailability[]>(harnesses);
+  const [harness, setHarness] = React.useState<HarnessId>(() =>
+    resolveDefaultSelectableHarness('dsh-native', harnesses),
+  );
+
+  React.useEffect(() => {
+    if (harnesses.length > 0) {
+      setLiveHarnesses(harnesses);
+    }
+  }, [harnesses]);
+
+  React.useEffect(() => {
+    let cancelled = false;
+    apiRequest<{ harnesses: HarnessAvailability[] }>('/harnesses')
+      .then((res) => {
+        if (!cancelled && Array.isArray(res?.harnesses)) {
+          setLiveHarnesses(res.harnesses);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  React.useEffect(() => {
+    setHarness((prev) =>
+      isHarnessSelectable(prev, liveHarnesses)
+        ? prev
+        : resolveDefaultSelectableHarness(prev, liveHarnesses),
+    );
+  }, [liveHarnesses]);
   const [role, setRole] = React.useState('architecture & coding');
   const [model, setModel] = React.useState('');
   const [prompt, setPrompt] = React.useState('');
@@ -46,6 +83,10 @@ export function NexusActionModal({
 
   const handleSubmit = async (ev: React.FormEvent) => {
     ev.preventDefault();
+    if (!isHarnessSelectable(harness, liveHarnesses)) {
+      setError('所选原生 CLI 未在本机安装或不可用，请改选可用的 Harness 引擎。');
+      return;
+    }
     setSubmitting(true);
     setError('');
     try {
@@ -174,23 +215,26 @@ export function NexusActionModal({
                 value={harness}
                 onChange={(e) => setHarness(e.target.value as HarnessId)}
               >
-                {(['dsh-native', 'codex', 'agy-acp', 'claude-code'] as HarnessId[]).map((id) => {
-                  const probe = harnesses.find((h) => h.harness === id);
-                  const label =
-                    id === 'dsh-native'
-                      ? 'DeepSeek 原生 (dsh-native)'
-                      : id === 'codex'
-                        ? 'OpenAI Codex (app-server)'
-                        : id === 'agy-acp'
-                          ? 'Google Antigravity (agy acp)'
-                          : 'Anthropic Claude Code (SDK)';
+                {HARNESS_ORDER.map((id) => {
+                  const probe = liveHarnesses.find((h) => h.harness === id);
+                  const selectable = isHarnessSelectable(id, liveHarnesses);
                   return (
-                    <option key={id} value={id}>
-                      {label} {probe && !probe.available ? '· 未检测到 CLI' : ''}
+                    <option
+                      key={id}
+                      value={id}
+                      disabled={!selectable}
+                      title={probe?.diagnostics?.error || probe?.version || undefined}
+                    >
+                      {formatHarnessOptionLabel(id, liveHarnesses)}
                     </option>
                   );
                 })}
               </select>
+              {liveHarnesses.some((h) => h.harness !== 'dsh-native' && !h.available) ? (
+                <div className="dshn-sub">
+                  仅复用本机已安装的外部 CLI（codex / claude / agy），未检测到时对应选项将标记为不可选。
+                </div>
+              ) : null}
             </div>
 
             <div className="dshn-field">
@@ -228,7 +272,11 @@ export function NexusActionModal({
           <button type="button" className="dshn-btn" onClick={onClose}>
             取消
           </button>
-          <button type="submit" className="dshn-btn primary" disabled={submitting}>
+          <button
+            type="submit"
+            className="dshn-btn primary"
+            disabled={submitting || !isHarnessSelectable(harness, liveHarnesses)}
+          >
             {submitting ? '正在创建…' : '确认创建'}
           </button>
         </div>

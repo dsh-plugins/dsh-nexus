@@ -292,6 +292,22 @@ export class NexusCoordinator {
     };
   }
 
+  private async requireAvailableAdapter(harness: HarnessId): Promise<HarnessAdapter> {
+    const adapter = this.deps.adapters.get(harness);
+    if (!adapter) {
+      throw new Error(`未找到 Harness 适配器：${harness}`);
+    }
+    const availability = await adapter.probeAvailability();
+    if (!availability.available) {
+      const target = availability.executablePath ? ` (${availability.executablePath})` : '';
+      const detail = availability.diagnostics?.error ? `：${availability.diagnostics.error}` : '';
+      throw new Error(
+        `Harness "${harness}" 不可用：未检测到已安装的本地 CLI${target}${detail}。请先安装对应 CLI 或在插件设置中配置可执行文件路径。`,
+      );
+    }
+    return adapter;
+  }
+
   async createNexus(params: {
     name: string;
     cwd: string;
@@ -304,6 +320,9 @@ export class NexusCoordinator {
       prompt?: string;
     };
   }): Promise<{ nexus: NexusRecord; initialPeer?: PeerRecord }> {
+    if (params.initialPeer) {
+      await this.requireAvailableAdapter(params.initialPeer.harness);
+    }
     const runtimeCfg = this.deps.getConfig();
     const now = Date.now();
     const record: NexusRecord = {
@@ -437,10 +456,7 @@ export class NexusCoordinator {
       throw new Error(`节点别名 "${alias}" 在当前 Nexus 中已存在。`);
     }
 
-    const adapter = this.deps.adapters.get(input.harness);
-    if (!adapter) {
-      throw new Error(`未找到 Harness 适配器：${input.harness}`);
-    }
+    await this.requireAvailableAdapter(input.harness);
 
     const now = Date.now();
     const peerId = `peer-${randomUUID().slice(0, 12)}`;
@@ -543,10 +559,7 @@ export class NexusCoordinator {
     }
 
     const targetHarness = input.harness ?? sourcePeer.harness;
-    const targetAdapter = this.deps.adapters.get(targetHarness);
-    if (!targetAdapter) {
-      throw new Error(`未找到目标 Harness 适配器：${targetHarness}`);
-    }
+    const targetAdapter = await this.requireAvailableAdapter(targetHarness);
 
     const lifecycle: PeerLifecycle = input.lifecycle ?? 'peer';
     const bridge = this.requireBridge();

@@ -211,7 +211,8 @@ export async function startNexusHost(ctx: HostCordisContext): Promise<void> {
             { value: 'any-peer', label: '任意平级节点可关闭 (any-peer)' },
           ],
         },
-        { type: 'text', key: 'codexBin', label: 'Codex 可执行文件覆盖（留空使用内置包）', default: '' },
+        { type: 'text', key: 'codexBin', label: 'Codex 可执行文件覆盖（留空使用 PATH 中的 codex）', default: '' },
+        { type: 'text', key: 'claudeBin', label: 'Claude Code 可执行文件覆盖（留空使用 PATH 中的 claude）', default: '' },
         { type: 'text', key: 'agyBin', label: 'AGY 可执行文件覆盖（留空使用 PATH 中的 agy）', default: '' },
         {
           type: 'textarea',
@@ -289,6 +290,7 @@ export async function startNexusHost(ctx: HostCordisContext): Promise<void> {
     new ClaudeCodeAdapter({
       processLedger,
       leaseManager,
+      getExecutableOverride: () => getConfig().claudeBin,
       getPermissionMode: () => getConfig().claudePermissionMode,
       log,
     }),

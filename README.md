@@ -67,9 +67,11 @@ Inspect active path-prefix write leases, owner aliases, and remaining TTL countd
 | Harness ID | Built-in Preset ID | Native Runtime Driver | Context Forking | Subagent Blocking Strategy | Prerequisites |
 | --- | --- | --- | --- | --- | --- |
 | `dsh-native` | `nexus-dsh` | DSH native `ReactLoopAgent` | Supported (seeded history replay via `isSeeded` + `inheritedEventCount`) | Denies native `agent`, `subagent_*`, `workflow`, `ralph`, etc. | Configured model provider in DSH |
-| `codex` | `nexus-codex` | `codex app-server --stdio` (JSON-RPC v2) | Supported (`thread/fork`) | Blocks `spawn_agent` and injects Caller-Scoped Loopback MCP | Codex CLI installed & authenticated (or set `codexBin`) |
-| `agy-acp` | `nexus-agy` | `agy acp` (ACP JSON-RPC stdio) | Supported (`session/fork`) | Dual interception via Hook + ACP permission handler | `agy` CLI available on `PATH` (or set `agyBin` / `agyEnvJson`) |
-| `claude-code` | `nexus-claude` | `@anthropic-ai/claude-agent-sdk` | Supported (`forkSession` + `alwaysLoad` MCP) | `disallowedTools` (`Task`/`Agent`) + `canUseTool` lease/approval bridge | Claude Code credentials configured |
+| `codex` | `nexus-codex` | `codex app-server --stdio` (JSON-RPC v2) | Supported (`thread/fork`) | Blocks `spawn_agent` and injects Caller-Scoped Loopback MCP | User-installed `codex` CLI on `PATH` (or set `codexBin`; never auto-downloaded) |
+| `agy-acp` | `nexus-agy` | `agy acp` (ACP JSON-RPC stdio) | Supported (`session/fork`) | Dual interception via Hook + ACP permission handler | User-installed `agy` CLI on `PATH` (or set `agyBin` / `agyEnvJson`) |
+| `claude-code` | `nexus-claude` | User-installed `claude` CLI (`stream-json` stdio) | Supported (`--resume` + `--fork-session`) | `--disallowedTools` (`Task`/`Agent`) + `can_use_tool` lease/approval bridge | User-installed `claude` CLI on `PATH` (or set `claudeBin`; never auto-downloaded) |
+
+> **Local CLI Reuse Policy**: `dsh-nexus` does **not** bundle or download `codex`, `claude`, or `agy` CLIs. It probes your local environment (`PATH` or configured `*Bin` override) and automatically disables missing CLI options in the UI and rejects unavailable harnesses on the server.
 
 ---
 
@@ -154,10 +156,11 @@ All settings are registered in DSH Settings under **Nexus 多智能体协同网*
 | `quietWindowMs` | `number` | `2000` | `0..10000` | Quiet window in ms for coalescing rapid `nexus_send` bursts |
 | `maxCollectingMs` | `number` | `10000` | `500..30000` | Maximum collection window in ms before flushing batched messages |
 | `canClosePeersPolicy` | `select` | `'human-only'` | `'human-only'` \| `'any-peer'` | Whether only human UI actions or any peer may close peers |
-| `codexBin` | `text` | `''` | Executable path | Optional override path for the Codex CLI binary |
-| `agyBin` | `text` | `''` | Executable path | Optional override path for the `agy` binary (defaults to `PATH`) |
+| `codexBin` | `text` | `''` | Executable path | Optional override path for the user-installed `codex` CLI (empty = resolve from `PATH`) |
+| `claudeBin` | `text` | `''` | Executable path | Optional override path for the user-installed `claude` CLI (empty = resolve from `PATH`) |
+| `agyBin` | `text` | `''` | Executable path | Optional override path for the user-installed `agy` binary (empty = resolve from `PATH`) |
 | `agyEnvJson` | `textarea` | `''` | JSON string | Extra environment variables JSON injected into `agy acp` subprocesses |
-| `claudePermissionMode` | `select` | `'default'` | `'default'` \| `'acceptEdits'` \| `'dontAsk'` \| `'bypassPermissions'` | Permission mode forwarded to Claude Agent SDK sessions |
+| `claudePermissionMode` | `select` | `'default'` | `'default'` \| `'acceptEdits'` \| `'dontAsk'` \| `'bypassPermissions'` | Permission mode forwarded to `claude` CLI (`stream-json`) sessions |
 
 ---
 

@@ -67,9 +67,11 @@
 | Harness ID | 内置预设 ID | 原生协议 / 驱动方式 | 原生上下文分叉 | 原生 Subagent 拦截策略 | 运行前提 |
 | --- | --- | --- | --- | --- | --- |
 | `dsh-native` | `nexus-dsh` | 复用 DSH 原生 `ReactLoopAgent` | 支持（基于已闭合会话历史 `isSeeded` + `inheritedEventCount` 分叉） | 禁用 `agent`、`subagent_*`、`workflow`、`ralph` 等原生工具 | DSH 已配置可用模型 Provider |
-| `codex` | `nexus-codex` | 驱动 `codex app-server --stdio`（JSON-RPC v2） | 支持（`thread/fork`） | 提示词与审批/工具策略禁用 `spawn_agent` 并挂载 Loopback MCP | 本机已安装并登录 Codex CLI（或配置 `codexBin`） |
-| `agy-acp` | `nexus-agy` | 驱动 `agy acp`（ACP JSON-RPC stdio） | 支持（`session/fork`） | Hook + ACP 权限回调双层拦截原生 subagent 与无锁写入 | 本机可用 `agy` CLI（或配置 `agyBin` / `agyEnvJson`） |
-| `claude-code` | `nexus-claude` | 驱动 `@anthropic-ai/claude-agent-sdk` | 支持（`forkSession` + `alwaysLoad` MCP） | `disallowedTools` 禁用原生 `Task`/`Agent` + `canUseTool` 统一收口审批与写锁 | 已配置 Claude Code 可用凭证 |
+| `codex` | `nexus-codex` | 驱动用户本地 `codex app-server --stdio`（JSON-RPC v2） | 支持（`thread/fork`） | 提示词与审批/工具策略禁用 `spawn_agent` 并挂载 Loopback MCP | 本机已安装并登录 `codex` CLI（`PATH` 或配置 `codexBin`，不自动下载） |
+| `agy-acp` | `nexus-agy` | 驱动用户本地 `agy acp`（ACP JSON-RPC stdio） | 支持（`session/fork`） | Hook + ACP 权限回调双层拦截原生 subagent 与无锁写入 | 本机已安装 `agy` CLI（`PATH` 或配置 `agyBin` / `agyEnvJson`） |
+| `claude-code` | `nexus-claude` | 驱动用户本地 `claude` CLI（`stream-json` stdio） | 支持（`--resume` + `--fork-session`） | `--disallowedTools` 禁用原生 `Task`/`Agent` + `can_use_tool` 统一收口审批与写锁 | 本机已安装并登录 `claude` CLI（`PATH` 或配置 `claudeBin`，不自动下载） |
+
+> **复用用户本地 CLI 策略**：`dsh-nexus` **不会**随插件下载或打包 `codex`、`claude` 或 `agy` CLI，而是直接探测本机 `PATH`（或配置的 `*Bin` 路径）。未安装对应 CLI 时，界面中的相应选项会被标记为不可选，服务端也会拒绝启动。
 
 ---
 
@@ -155,10 +157,11 @@ dsh plugin add @dsh-plugin/dsh-nexus@next
 | `quietWindowMs` | `number` | `2000` | `0 ~ 10000` | `nexus_send` 连续消息合批静默等待窗口（毫秒） |
 | `maxCollectingMs` | `number` | `10000` | `500 ~ 30000` | 连续消息合批的最长累计等待上限（毫秒） |
 | `canClosePeersPolicy` | `select` | `'human-only'` | `'human-only'` \| `'any-peer'` | 允许关闭并归档节点的权限策略：仅限人类 UI 操作，或允许平级节点调用 `nexus_control_peer(close)` |
-| `codexBin` | `text` | `''` | 可执行文件路径 | 自定义 Codex CLI 路径，留空时优先使用包内集成或系统默认 |
-| `agyBin` | `text` | `''` | 可执行文件路径 | 自定义 `agy` 可执行文件路径，留空时从 `PATH` 解析 |
+| `codexBin` | `text` | `''` | 可执行文件路径 | 自定义用户本地 `codex` CLI 路径，留空时直接复用 `PATH` 中的 `codex` |
+| `claudeBin` | `text` | `''` | 可执行文件路径 | 自定义用户本地 `claude` CLI 路径，留空时直接复用 `PATH` 中的 `claude` |
+| `agyBin` | `text` | `''` | 可执行文件路径 | 自定义用户本地 `agy` 可执行文件路径，留空时直接从 `PATH` 解析 |
 | `agyEnvJson` | `textarea` | `''` | JSON 字符串 | 为 `agy acp` 注入额外环境变量 JSON（用于消除 SSH/桌面会话态差异） |
-| `claudePermissionMode` | `select` | `'default'` | `'default'` \| `'acceptEdits'` \| `'dontAsk'` \| `'bypassPermissions'` | Claude Code SDK 的权限审批模式 |
+| `claudePermissionMode` | `select` | `'default'` | `'default'` \| `'acceptEdits'` \| `'dontAsk'` \| `'bypassPermissions'` | 透传给本地 `claude` CLI 会话的权限审批模式 |
 
 ---
 

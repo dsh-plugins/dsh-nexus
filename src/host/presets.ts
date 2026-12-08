@@ -79,7 +79,7 @@ export async function registerNexusPresets(
       {
         id: 'nexus-claude',
         name: 'Nexus · Claude Code 原生',
-        description: '通过 Claude Agent SDK 驱动 Claude Code，disallowedTools + canUseTool 双层拦截原生子代理。',
+        description: '复用本机 Claude Code CLI (stream-json stdio)，disallowedTools + can_use_tool 双层拦截原生子代理。',
         order: 53,
         plugins: [
           {

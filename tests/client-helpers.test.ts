@@ -1,13 +1,18 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  HARNESS_ORDER,
   NEXUS_MAIN_PANEL_ID,
   NEXUS_RESOURCE_PREFIX,
   extractToolArgsRaw,
   extractToolResultText,
+  formatHarnessOptionLabel,
+  isHarnessSelectable,
   openNexusSurface,
   parseNexusContentId,
+  resolveDefaultSelectableHarness,
 } from '../src/client/client-helpers.js';
+import type { HarnessAvailability } from '../src/protocol/types.js';
 
 describe('client-helpers', () => {
   it('parseNexusContentId decodes valid nexus IDs and ignores overview/invalid inputs', () => {
@@ -134,5 +139,41 @@ describe('client-helpers', () => {
     };
     assert.equal(extractToolArgsRaw(resultWithoutCall), undefined);
     assert.equal(extractToolResultText(resultWithoutCall), undefined);
+  });
+
+  it('harness availability helpers disable missing CLIs and resolve an available fallback', () => {
+    assert.deepEqual(HARNESS_ORDER, ['dsh-native', 'codex', 'agy-acp', 'claude-code']);
+
+    // 未完成探测前：仅 dsh-native 默认可选，外部 CLI 不可选或未就绪时不选作默认
+    assert.equal(isHarnessSelectable('dsh-native', []), true);
+    assert.equal(isHarnessSelectable('codex', []), false);
+    assert.equal(resolveDefaultSelectableHarness('codex', []), 'dsh-native');
+
+    const probed: HarnessAvailability[] = [
+      { harness: 'dsh-native', available: true },
+      { harness: 'codex', available: false, diagnostics: { error: 'codex CLI not found' } },
+      { harness: 'agy-acp', available: true, version: '1.2.3' },
+      { harness: 'claude-code', available: false, diagnostics: { error: 'claude CLI not found' } },
+    ];
+
+    assert.equal(isHarnessSelectable('dsh-native', probed), true);
+    assert.equal(isHarnessSelectable('codex', probed), false);
+    assert.equal(isHarnessSelectable('agy-acp', probed), true);
+    assert.equal(isHarnessSelectable('claude-code', probed), false);
+
+    assert.equal(resolveDefaultSelectableHarness('codex', probed), 'dsh-native');
+    assert.equal(resolveDefaultSelectableHarness('agy-acp', probed), 'agy-acp');
+    assert.equal(
+      resolveDefaultSelectableHarness('dsh-native', [
+        { harness: 'dsh-native', available: false },
+        { harness: 'agy-acp', available: true },
+      ]),
+      'agy-acp',
+    );
+
+    assert.match(formatHarnessOptionLabel('dsh-native', probed), /DeepSeek/);
+    assert.match(formatHarnessOptionLabel('codex', probed), /未安装 CLI（不可选）/);
+    assert.match(formatHarnessOptionLabel('claude-code', probed), /未安装 CLI（不可选）/);
+    assert.match(formatHarnessOptionLabel('agy-acp', probed), /1\.2\.3/);
   });
 });

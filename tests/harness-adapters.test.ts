@@ -1,0 +1,509 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { AtomicJsonStore } from '../src/core/atomic-json-store.js';
+import { NexusCoordinator } from '../src/core/coordinator.js';
+import { DeadlockDetector } from '../src/core/deadlock-detector.js';
+import { FileLeaseManager } from '../src/core/file-lease-manager.js';
+import { PeerMessageBus } from '../src/core/message-bus.js';
+import { ProcessLedger } from '../src/core/process-ledger.js';
+import { AgyAcpAdapter } from '../src/harness/agy-acp-adapter.js';
+import { ClaudeCodeAdapter } from '../src/harness/claude-adapter.js';
+import { CodexAdapter } from '../src/harness/codex-adapter.js';
+import type {
+  HarnessAdapter,
+  NormalizedEvent,
+  NormalizedEventSink,
+  PeerRecord,
+} from '../src/protocol/types.js';
+
+async function writeExecutable(dir: string, name: string, script: string): Promise<string> {
+  const filePath = join(dir, name);
+  await writeFile(filePath, script, 'utf8');
+  await chmod(filePath, 0o755);
+  return filePath;
+}
+
+describe('external CLI harness adapters (no bundled SDK/CLI)', () => {
+  it('CodexAdapter.probeAvailability detects missing vs installed user codex CLI', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dshn-codex-probe-'));
+    const store = new AtomicJsonStore(dir);
+    const ledger = new ProcessLedger(store, { info: () => {}, warn: () => {}, error: () => {} });
+    try {
+      const missingAdapter = new CodexAdapter({
+        processLedger: ledger,
+        getExecutableOverride: () => join(dir, 'nonexistent-codex'),
+        log: { info: () => {}, warn: () => {}, error: () => {} },
+      });
+      const missingProbe = await missingAdapter.probeAvailability();
+      assert.equal(missingProbe.harness, 'codex');
+      assert.equal(missingProbe.available, false);
+      assert.ok(missingProbe.executablePath?.includes('nonexistent-codex'));
+      assert.ok(missingProbe.diagnostics?.error?.includes('ENOENT'));
+
+      const fakeCodex = await writeExecutable(
+        dir,
+        'codex-mock',
+        `#!/usr/bin/env node
+if (process.argv.includes('--version')) {
+  console.log('codex-cli 0.99.1');
+  process.exit(0);
+}
+process.exit(1);
+`,
+      );
+      const presentAdapter = new CodexAdapter({
+        processLedger: ledger,
+        getExecutableOverride: () => fakeCodex,
+        log: { info: () => {}, warn: () => {}, error: () => {} },
+      });
+      const presentProbe = await presentAdapter.probeAvailability();
+      assert.equal(presentProbe.harness, 'codex');
+      assert.equal(presentProbe.available, true);
+      assert.equal(presentProbe.version, 'codex-cli 0.99.1');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('AgyAcpAdapter.probeAvailability detects missing vs installed user agy CLI', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dshn-agy-probe-'));
+    const store = new AtomicJsonStore(dir);
+    const ledger = new ProcessLedger(store, { info: () => {}, warn: () => {}, error: () => {} });
+    try {
+      const missingAdapter = new AgyAcpAdapter({
+        processLedger: ledger,
+        getExecutableOverride: () => join(dir, 'nonexistent-agy'),
+        log: { info: () => {}, warn: () => {}, error: () => {} },
+      });
+      const missingProbe = await missingAdapter.probeAvailability();
+      assert.equal(missingProbe.harness, 'agy-acp');
+      assert.equal(missingProbe.available, false);
+      assert.ok(missingProbe.executablePath?.includes('nonexistent-agy'));
+      assert.ok(missingProbe.diagnostics?.error?.includes('ENOENT'));
+
+      const fakeAgy = await writeExecutable(
+        dir,
+        'agy-mock',
+        `#!/usr/bin/env node
+if (process.argv.includes('--version')) {
+  console.log('agy 2.4.0');
+  process.exit(0);
+}
+process.exit(1);
+`,
+      );
+      const presentAdapter = new AgyAcpAdapter({
+        processLedger: ledger,
+        getExecutableOverride: () => fakeAgy,
+        log: { info: () => {}, warn: () => {}, error: () => {} },
+      });
+      const presentProbe = await presentAdapter.probeAvailability();
+      assert.equal(presentProbe.harness, 'agy-acp');
+      assert.equal(presentProbe.available, true);
+      assert.equal(presentProbe.version, 'agy 2.4.0');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('ClaudeCodeAdapter probes user claude CLI and drives stream-json control/can_use_tool/fork protocol', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dshn-claude-proto-'));
+    const store = new AtomicJsonStore(join(dir, 'store'));
+    const ledger = new ProcessLedger(store, { info: () => {}, warn: () => {}, error: () => {} });
+    const leaseManager = new FileLeaseManager();
+    const deadlockDetector = new DeadlockDetector();
+    const messageBus = new PeerMessageBus({ quietWindowMs: 20, maxCollectingMs: 50 });
+
+    const traceFile = join(dir, 'claude-trace.jsonl');
+    const mockClaude = await writeExecutable(
+      dir,
+      'claude-mock',
+      `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+
+const tracePath = process.env.DSHN_TEST_TRACE;
+const log = (entry) => appendFileSync(tracePath, JSON.stringify(entry) + '\\n');
+
+if (process.argv.includes('--version')) {
+  console.log('2.1.0 (Claude Code)');
+  process.exit(0);
+}
+
+log({ kind: 'spawn', argv: process.argv.slice(2) });
+const isFork = process.argv.includes('--fork-session');
+const sessionId = isFork ? 'claude-fork-sess-2' : 'claude-sess-1';
+let reqSeq = 0;
+const pendingControl = new Map();
+
+const sendControl = (request) => {
+  const request_id = 'cli-req-' + (++reqSeq);
+  process.stdout.write(JSON.stringify({ type: 'control_request', request_id, request }) + '\\n');
+  return new Promise((resolve) => pendingControl.set(request_id, resolve));
+};
+
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', async (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  log({ kind: 'stdin', msg });
+
+  if (msg.type === 'control_response') {
+    const cb = pendingControl.get(msg.response?.request_id);
+    if (cb) {
+      pendingControl.delete(msg.response.request_id);
+      cb(msg.response);
+    }
+    return;
+  }
+
+  if (msg.type === 'control_request') {
+    if (msg.request?.subtype === 'initialize') {
+      process.stdout.write(JSON.stringify({
+        type: 'control_response',
+        response: { subtype: 'success', request_id: msg.request_id, response: { commands: [] } },
+      }) + '\\n');
+      return;
+    }
+    if (msg.request?.subtype === 'interrupt') {
+      log({ kind: 'interrupted' });
+      process.stdout.write(JSON.stringify({
+        type: 'control_response',
+        response: { subtype: 'success', request_id: msg.request_id, response: {} },
+      }) + '\\n');
+      process.stdout.write(JSON.stringify({
+        type: 'result',
+        subtype: 'success',
+        terminal_reason: 'aborted_streaming',
+        session_id: sessionId,
+      }) + '\\n');
+      return;
+    }
+  }
+
+  if (msg.type === 'user') {
+    if (msg.message?.content === 'slow turn' || msg.message?.content === 'steer msg') {
+      return;
+    }
+    if (isFork) {
+      process.stdout.write(JSON.stringify({
+        type: 'assistant',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'forked ok' }] },
+      }) + '\\n');
+      process.stdout.write(JSON.stringify({
+        type: 'result',
+        subtype: 'success',
+        session_id: sessionId,
+        result: 'forked ok',
+      }) + '\\n');
+      return;
+    }
+
+    // Exercise 5 can_use_tool paths before completing the turn
+    const rAgent = await sendControl({
+      subtype: 'can_use_tool',
+      tool_name: 'Agent',
+      input: { prompt: 'nested' },
+      tool_use_id: 'tu-agent',
+    });
+    log({ kind: 'can_use_tool_result', tool: 'Agent', res: rAgent });
+
+    const rMcp = await sendControl({
+      subtype: 'can_use_tool',
+      tool_name: 'mcp__dsh-nexus__nexus_list_peers',
+      input: {},
+      tool_use_id: 'tu-mcp',
+    });
+    log({ kind: 'can_use_tool_result', tool: 'MCP', res: rMcp });
+
+    const rWrite = await sendControl({
+      subtype: 'can_use_tool',
+      tool_name: 'Write',
+      input: { file_path: 'locked.txt', content: 'x' },
+      tool_use_id: 'tu-write',
+    });
+    log({ kind: 'can_use_tool_result', tool: 'Write', res: rWrite });
+
+    const rAsk = await sendControl({
+      subtype: 'can_use_tool',
+      tool_name: 'AskUserQuestion',
+      input: { questions: [{ header: 'Choice', question: 'Pick one', options: [{ label: 'A' }] }] },
+      tool_use_id: 'tu-ask',
+    });
+    log({ kind: 'can_use_tool_result', tool: 'AskUserQuestion', res: rAsk });
+
+    const rBash = await sendControl({
+      subtype: 'can_use_tool',
+      tool_name: 'Bash',
+      input: { command: 'echo hello' },
+      tool_use_id: 'tu-bash',
+    });
+    log({ kind: 'can_use_tool_result', tool: 'Bash', res: rBash });
+
+    process.stdout.write(JSON.stringify({
+      type: 'stream_event',
+      event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'hello ' } },
+    }) + '\\n');
+    process.stdout.write(JSON.stringify({
+      type: 'assistant',
+      message: {
+        role: 'assistant',
+        content: [
+          { type: 'tool_use', id: 'tu-bash', name: 'Bash', input: { command: 'echo hello' } },
+          { type: 'text', text: 'hello world' },
+        ],
+      },
+    }) + '\\n');
+    process.stdout.write(JSON.stringify({
+      type: 'user',
+      message: {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'tu-bash', content: 'ok', is_error: false }],
+      },
+    }) + '\\n');
+    process.stdout.write(JSON.stringify({
+      type: 'result',
+      subtype: 'success',
+      session_id: sessionId,
+      result: 'hello world',
+    }) + '\\n');
+  }
+});
+`,
+    );
+
+    const prevTraceEnv = process.env.DSHN_TEST_TRACE;
+    process.env.DSHN_TEST_TRACE = traceFile;
+
+    const missingAdapter = new ClaudeCodeAdapter({
+      processLedger: ledger,
+      leaseManager,
+      getExecutableOverride: () => join(dir, 'nonexistent-claude'),
+      getPermissionMode: () => 'default',
+      log: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+
+    const claudeAdapter = new ClaudeCodeAdapter({
+      processLedger: ledger,
+      leaseManager,
+      getExecutableOverride: () => mockClaude,
+      getPermissionMode: () => 'acceptEdits',
+      log: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+
+    const coordinator = new NexusCoordinator({
+      store,
+      leaseManager,
+      deadlockDetector,
+      messageBus,
+      processLedger: ledger,
+      adapters: new Map<any, HarnessAdapter>([['claude-code', claudeAdapter]]),
+      getConfig: () => ({
+        maxPeers: 8,
+        defaultLeaseTtlSec: 600,
+        quietWindowMs: 20,
+        maxCollectingMs: 50,
+        canClosePeersPolicy: 'human-only',
+        claudePermissionMode: 'acceptEdits',
+      }),
+      mcpEndpointBase: () => ({
+        url: 'http://127.0.0.1:0/mcp/nexus',
+        leaseCheckUrl: 'http://127.0.0.1:0/internal/lease-check',
+      }),
+      log: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+
+    coordinator.attachHostBridge({
+      async createPeerSession({ peer }) {
+        return {
+          peerId: peer.peerId,
+          sendPrompt: async () => {},
+          cancelTurn: async () => {},
+          readEvents: () => [],
+          readTranscriptSummary: () => ({ cursor: 0, summaryText: '', modifiedFiles: [] }),
+          dispose: async () => {},
+        };
+      },
+      async ensureLivePeerHost() {
+        throw new Error('not expected');
+      },
+      async readSessionEvents() {
+        return [];
+      },
+    });
+
+    try {
+      const missingProbe = await missingAdapter.probeAvailability();
+      assert.equal(missingProbe.harness, 'claude-code');
+      assert.equal(missingProbe.available, false);
+      assert.ok(missingProbe.executablePath?.includes('nonexistent-claude'));
+      assert.ok(missingProbe.diagnostics?.error?.includes('ENOENT'));
+
+      const presentProbe = await claudeAdapter.probeAvailability();
+      assert.equal(presentProbe.harness, 'claude-code');
+      assert.equal(presentProbe.available, true);
+      assert.equal(presentProbe.version, '2.1.0 (Claude Code)');
+
+      const { nexus, initialPeer } = await coordinator.createNexus({
+        name: 'ClaudeProtoMesh',
+        cwd: dir,
+        initialPeer: {
+          alias: 'claude-dev',
+          harness: 'claude-code',
+          role: 'developer',
+          model: 'claude-sonnet-4-5',
+        },
+      });
+      const holderPeer: PeerRecord = {
+        peerId: 'holder-peer',
+        alias: 'holder',
+        harness: 'dsh-native',
+        role: 'owner',
+        lifecycle: 'peer',
+        status: 'idle',
+        createdAt: 1,
+        updatedAt: 1,
+      };
+      leaseManager.acquire({
+        nexusId: nexus.id,
+        cwd: dir,
+        peerId: holderPeer.peerId,
+        alias: holderPeer.alias,
+        path: 'locked.txt',
+      });
+
+      const events: NormalizedEvent[] = [];
+      const violations: string[] = [];
+      const approvalRequests: string[] = [];
+      let askedQuestionsCount = 0;
+
+      const baseSink = coordinator.createPeerSink(
+        nexus,
+        initialPeer,
+        (ev) => events.push(ev),
+        async (req) => {
+          approvalRequests.push(req.toolName);
+          return 'allowed-once';
+        },
+        async (questions) => {
+          askedQuestionsCount += questions.length;
+          return { [questions[0]?.id ?? 'q0']: ['A'] };
+        },
+      );
+      const sink: NormalizedEventSink = {
+        ...baseSink,
+        reportSubagentViolation: async (toolName) => {
+          violations.push(toolName);
+          await baseSink.reportSubagentViolation?.(toolName);
+        },
+      };
+
+      const spec = coordinator.buildLaunchSpec(nexus, initialPeer);
+      const session = await claudeAdapter.openSession(spec, sink);
+      await session.sendPrompt({ text: 'Run all protocol checks', sourceKind: 'user-rpc' }, new AbortController().signal);
+
+      assert.equal(session.nativeHandle, 'claude-sess-1');
+      assert.deepEqual(violations, ['Agent']);
+      assert.deepEqual(approvalRequests, ['Bash']);
+      assert.equal(askedQuestionsCount, 1);
+      assert.ok(events.some((e) => e.type === 'text-delta' && e.text.includes('hello ')));
+      assert.ok(events.some((e) => e.type === 'tool-call' && e.name === 'Bash'));
+      assert.ok(events.some((e) => e.type === 'tool-result' && e.callId === 'tu-bash'));
+      assert.ok(events.some((e) => e.type === 'turn-completed' && e.status === 'completed'));
+
+      // Active slow turn -> steerTurn -> cancelTurn (control_request interrupt)
+      const slowPromise = session.sendPrompt(
+        { text: 'slow turn', sourceKind: 'user-rpc' },
+        new AbortController().signal,
+      );
+      const steerStatus = await session.steerTurn?.({ text: 'steer msg', sourceKind: 'peer-message' });
+      assert.equal(steerStatus, 'accepted');
+      await session.cancelTurn();
+      await slowPromise;
+      assert.ok(events.some((e) => e.type === 'turn-completed' && e.status === 'aborted'));
+
+      await session.dispose();
+
+      // Verify forkSession passes --resume + --fork-session
+      const forkEvents: NormalizedEvent[] = [];
+      const forkSink: NormalizedEventSink = {
+        ...baseSink,
+        emit: (ev) => forkEvents.push(ev),
+      };
+      const forkedSession = await claudeAdapter.forkSession('claude-sess-1', {
+        ...spec,
+        peerId: 'claude-fork-peer',
+        alias: 'claude-fork',
+      }, forkSink);
+      await forkedSession.sendPrompt(
+        { text: 'Continue in fork', sourceKind: 'user-rpc' },
+        new AbortController().signal,
+      );
+      assert.equal(forkedSession.nativeHandle, 'claude-fork-sess-2');
+      assert.ok(forkEvents.some((e) => e.type === 'turn-completed' && e.status === 'completed'));
+      await forkedSession.dispose();
+
+      const traceLines = (await readFile(traceFile, 'utf8'))
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l) as Record<string, any>);
+
+      const spawns = traceLines.filter((t) => t.kind === 'spawn');
+      assert.equal(spawns.length, 2);
+      assert.ok(spawns[0].argv.includes('--output-format'));
+      assert.ok(spawns[0].argv.includes('stream-json'));
+      assert.ok(spawns[0].argv.includes('--permission-prompt-tool=stdio'));
+      assert.ok(spawns[0].argv.includes('--disallowedTools'));
+      assert.ok(spawns[0].argv.includes('--permission-mode'));
+      assert.ok(spawns[0].argv.includes('acceptEdits'));
+
+      assert.ok(spawns[1].argv.includes('--resume'));
+      assert.ok(spawns[1].argv.includes('claude-sess-1'));
+      assert.ok(spawns[1].argv.includes('--fork-session'));
+
+      const initMsg = traceLines.find(
+        (t) => t.kind === 'stdin' && t.msg?.type === 'control_request' && t.msg?.request?.subtype === 'initialize',
+      );
+      assert.ok(initMsg?.msg?.request?.appendSystemPrompt?.length > 0);
+
+      const steerMsg = traceLines.find(
+        (t) => t.kind === 'stdin' && t.msg?.type === 'user' && t.msg?.message?.content === 'steer msg',
+      );
+      assert.ok(steerMsg);
+
+      const interruptMsg = traceLines.find(
+        (t) => t.kind === 'stdin' && t.msg?.type === 'control_request' && t.msg?.request?.subtype === 'interrupt',
+      );
+      assert.ok(interruptMsg);
+
+      const agentRes = traceLines.find((t) => t.kind === 'can_use_tool_result' && t.tool === 'Agent');
+      assert.equal(agentRes?.res?.response?.behavior, 'deny');
+
+      const mcpRes = traceLines.find((t) => t.kind === 'can_use_tool_result' && t.tool === 'MCP');
+      assert.equal(mcpRes?.res?.response?.behavior, 'allow');
+
+      const writeRes = traceLines.find((t) => t.kind === 'can_use_tool_result' && t.tool === 'Write');
+      assert.equal(writeRes?.res?.response?.behavior, 'deny');
+
+      const askRes = traceLines.find((t) => t.kind === 'can_use_tool_result' && t.tool === 'AskUserQuestion');
+      assert.equal(askRes?.res?.response?.behavior, 'allow');
+      assert.ok(askRes?.res?.response?.updatedInput?.answers);
+
+      const bashRes = traceLines.find((t) => t.kind === 'can_use_tool_result' && t.tool === 'Bash');
+      assert.equal(bashRes?.res?.response?.behavior, 'allow');
+    } finally {
+      if (prevTraceEnv === undefined) {
+        delete process.env.DSHN_TEST_TRACE;
+      } else {
+        process.env.DSHN_TEST_TRACE = prevTraceEnv;
+      }
+      await coordinator.dispose();
+      messageBus.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

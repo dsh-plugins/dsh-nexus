@@ -335,6 +335,7 @@ export interface DeliveryReceipt {
 
 export interface PluginRuntimeConfig extends NexusConfig {
   codexBin?: string;
+  claudeBin?: string;
   agyBin?: string;
   agyEnvJson?: string;
   claudePermissionMode: 'default' | 'acceptEdits' | 'bypassPermissions' | 'dontAsk';

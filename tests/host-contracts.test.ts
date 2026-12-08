@@ -1531,4 +1531,145 @@ describe('DSH 0.2.2 AgentFactory 代理、snapshotEvents、persistence.open 与�
       messageBus.dispose();
     }
   });
+
+  it('NexusCoordinator.createNexus / spawnPeer / forkPeer 在外部 CLI 不可用时前置拒绝且不产生残留节点', async () => {
+    const blockedCodex: HarnessAdapter = {
+      id: 'codex',
+      capabilities: {
+        supportsStreaming: true,
+        supportsReasoningStream: true,
+        supportsNativeTools: true,
+        supportsHttpMcp: true,
+        supportsSteerInTurn: true,
+        supportsSessionResume: true,
+        supportsNativeFork: true,
+        subagentBlockerMode: 'mcp-omit+prompt',
+      },
+      probeAvailability: async () => ({
+        harness: 'codex',
+        available: false,
+        diagnostics: { error: 'codex CLI not found in PATH' },
+      }),
+      listModels: async () => [],
+      openSession: async () => {
+        throw new Error('should not spawn unavailable codex session');
+      },
+    };
+
+    const blockedClaude: HarnessAdapter = {
+      id: 'claude-code',
+      capabilities: {
+        supportsStreaming: true,
+        supportsReasoningStream: true,
+        supportsNativeTools: true,
+        supportsHttpMcp: true,
+        supportsSteerInTurn: true,
+        supportsSessionResume: true,
+        supportsNativeFork: true,
+        subagentBlockerMode: 'disallowedTools+canUseTool',
+      },
+      probeAvailability: async () => ({
+        harness: 'claude-code',
+        available: false,
+        diagnostics: { error: 'claude CLI not found in PATH' },
+      }),
+      listModels: async () => [],
+      openSession: async () => {
+        throw new Error('should not spawn unavailable claude session');
+      },
+    };
+
+    const { coordinator, messageBus } = createTestCoordinator(
+      'dshn-guard-cli',
+      new Map<any, HarnessAdapter>([
+        ['dsh-native', new DshNativeAdapter()],
+        ['codex', blockedCodex],
+        ['claude-code', blockedClaude],
+      ]),
+    );
+
+    let hostCreateCalls = 0;
+    coordinator.attachHostBridge({
+      async createPeerSession({ peer }) {
+        hostCreateCalls += 1;
+        return {
+          peerId: peer.peerId,
+          sendPrompt: async () => {},
+          cancelTurn: async () => {},
+          readEvents: () => [],
+          readTranscriptSummary: () => ({ cursor: 0, summaryText: '', modifiedFiles: [] }),
+          dispose: async () => {},
+        };
+      },
+      async ensureLivePeerHost() {
+        throw new Error('not expected');
+      },
+      async readSessionEvents() {
+        return [
+          { type: 'user/message', seq: 0, data: { content: 'hi' } },
+          { type: 'assistant/message', seq: 1, data: { content: 'ok' } },
+          { type: 'turn/end', seq: 2, data: {} },
+        ];
+      },
+    });
+
+    try {
+      await assert.rejects(
+        () =>
+          coordinator.createNexus({
+            name: 'BlockedMesh',
+            cwd: '/tmp',
+            initialPeer: {
+              alias: 'lead',
+              harness: 'codex',
+              role: 'architect',
+              prompt: 'hi',
+            },
+          }),
+        /codex.*不可用/,
+      );
+      assert.equal(coordinator.listNexuses().length, 0);
+      assert.equal(hostCreateCalls, 0);
+
+      const { nexus, initialPeer } = await coordinator.createNexus({
+        name: 'SafeMesh',
+        cwd: '/tmp',
+        initialPeer: {
+          alias: 'lead',
+          harness: 'dsh-native',
+          role: 'architect',
+        },
+      });
+      initialPeer.status = 'idle';
+      assert.equal(coordinator.listNexuses().length, 1);
+      assert.equal(coordinator.getNexus(nexus.id)?.peers.length, 1);
+
+      await assert.rejects(
+        () =>
+          coordinator.spawnPeer(initialPeer.peerId, nexus.id, {
+            alias: 'claude-worker',
+            harness: 'claude-code',
+            role: 'worker',
+            prompt: 'do work',
+          }),
+        /claude-code.*不可用/,
+      );
+      assert.equal(coordinator.getNexus(nexus.id)?.peers.length, 1);
+
+      await assert.rejects(
+        () =>
+          coordinator.forkPeer(initialPeer.peerId, nexus.id, {
+            fromPeer: initialPeer.peerId,
+            alias: 'codex-fork',
+            harness: 'codex',
+            prompt: 'fork work',
+          }),
+        /codex.*不可用/,
+      );
+      assert.equal(coordinator.getNexus(nexus.id)?.peers.length, 1);
+    } finally {
+      await coordinator.dispose();
+      messageBus.dispose();
+    }
+  });
 });

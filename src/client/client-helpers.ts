@@ -1,5 +1,46 @@
+import type { HarnessAvailability, HarnessId } from '../protocol/types.js';
+
 export const NEXUS_RESOURCE_PREFIX = 'dsh-resource://dsh-nexus/';
 export const NEXUS_MAIN_PANEL_ID = 'dsh-nexus';
+export const HARNESS_ORDER: readonly HarnessId[] = ['dsh-native', 'codex', 'agy-acp', 'claude-code'];
+
+export function isHarnessSelectable(id: HarnessId, harnesses: readonly HarnessAvailability[]): boolean {
+  const probe = harnesses.find((h) => h.harness === id);
+  return probe ? Boolean(probe.available) : id === 'dsh-native';
+}
+
+export function formatHarnessOptionLabel(id: HarnessId, harnesses: readonly HarnessAvailability[]): string {
+  const probe = harnesses.find((h) => h.harness === id);
+  const base =
+    id === 'dsh-native'
+      ? 'DeepSeek 原生 (dsh-native)'
+      : id === 'codex'
+        ? 'OpenAI Codex CLI (codex)'
+        : id === 'agy-acp'
+          ? 'Google Antigravity CLI (agy)'
+          : 'Anthropic Claude Code CLI (claude)';
+  if (!probe) {
+    return id === 'dsh-native' ? base : `${base} · 检测 CLI 中…`;
+  }
+  if (!probe.available) {
+    return `${base} · 未安装 CLI（不可选）`;
+  }
+  if (id !== 'dsh-native' && probe.version) {
+    return `${base} (${probe.version})`;
+  }
+  return base;
+}
+
+export function resolveDefaultSelectableHarness(
+  preferred: HarnessId | undefined,
+  harnesses: readonly HarnessAvailability[],
+): HarnessId {
+  if (preferred && isHarnessSelectable(preferred, harnesses)) {
+    return preferred;
+  }
+  const firstAvailable = HARNESS_ORDER.find((id) => isHarnessSelectable(id, harnesses));
+  return firstAvailable ?? 'dsh-native';
+}
 
 export interface SidebarRightLike {
   mounted?: { getSnapshot(): unknown };
