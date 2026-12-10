@@ -12,7 +12,13 @@ import type { ResolvedImageData } from './tool-result-format.js';
 
 export const DEFAULT_IMAGE_MAX_DIMENSION = 2048;
 export const DEFAULT_IMAGE_MAX_BYTES = 4 * 1024 * 1024;
-const LOCAL_FALLBACK_MAX_BYTES = 10 * 1024 * 1024;
+
+function resolveTargetMaxBytes(target: ImageRequestTargetLike): number {
+  const candidate = target.maxBytes ?? target.maxImageBytes ?? target.imageTargetBytes ?? DEFAULT_IMAGE_MAX_BYTES;
+  return typeof candidate === 'number' && Number.isFinite(candidate) && candidate > 0
+    ? Math.floor(candidate)
+    : DEFAULT_IMAGE_MAX_BYTES;
+}
 
 export const DEFAULT_IMAGE_REQUEST_TARGET: ImageRequestTargetLike = Object.freeze({
   width: DEFAULT_IMAGE_MAX_DIMENSION,
@@ -53,12 +59,13 @@ export async function loadImageBlock(
   options.signal?.throwIfAborted?.();
 
   const target = options.target ?? DEFAULT_IMAGE_REQUEST_TARGET;
+  const maxBytes = resolveTargetMaxBytes(target);
 
   // 1. Prefer DSH AttachmentStore.readImageRequest (normalized size/bytes)
   if (options.attachments?.readImageRequest) {
     try {
       const loaded = await options.attachments.readImageRequest(att, target, options.signal);
-      if (loaded?.data && loaded.data.byteLength > 0) {
+      if (loaded?.data && loaded.data.byteLength > 0 && loaded.data.byteLength <= maxBytes) {
         const mediaType = normalizeImageMediaType(
           loaded.mediaType ?? loaded.ref?.mediaType ?? att.mediaType ?? att.mimeType,
         );
@@ -77,7 +84,7 @@ export async function loadImageBlock(
   if (options.attachments?.readImage) {
     try {
       const loaded = await options.attachments.readImage(att, options.signal);
-      if (loaded?.data && loaded.data.byteLength > 0) {
+      if (loaded?.data && loaded.data.byteLength > 0 && loaded.data.byteLength <= maxBytes) {
         const mediaType = normalizeImageMediaType(
           loaded.mediaType ?? loaded.ref?.mediaType ?? att.mediaType ?? att.mimeType,
         );
@@ -96,10 +103,13 @@ export async function loadImageBlock(
   if (localPath) {
     try {
       const info = await stat(localPath);
-      if (!info.isFile() || info.size <= 0 || info.size > LOCAL_FALLBACK_MAX_BYTES) {
+      if (!info.isFile() || info.size <= 0 || info.size > maxBytes) {
         return undefined;
       }
       const data = await readFile(localPath);
+      if (data.byteLength <= 0 || data.byteLength > maxBytes) {
+        return undefined;
+      }
       const mediaType = normalizeImageMediaType(att.mediaType ?? att.mimeType ?? inferMediaTypeFromPath(localPath));
       return {
         base64: data.toString('base64'),
@@ -123,6 +133,17 @@ export async function resolveImageBlocks(
     if (img) {
       resolved.push(img);
     }
+  }
+  return resolved;
+}
+
+export async function resolveImageSlots(
+  blocks: readonly ImageBlock[],
+  options: LoadImageOptions = {},
+): Promise<Array<ResolvedImageData | undefined>> {
+  const resolved: Array<ResolvedImageData | undefined> = [];
+  for (const block of blocks) {
+    resolved.push(await loadImageBlock(block, options));
   }
   return resolved;
 }
@@ -280,6 +301,93 @@ export async function buildMultimodalTurnInput(
   };
 }
 
+export const TRAILING_HOST_CONTEXT_HEADER = '[Additional host message received after tool execution]';
+
+/**
+ * Renders non-tool trailing messages appended by DSH after tool results (e.g. runtime-context
+ * updates, cwd changes, or user follow-up messages) into ordered text/image parts so tool-resume
+ * can deliver them without dropping context.
+ */
+export async function buildTrailingHostContextParts(
+  messages: readonly RequestMessage[],
+  options: LoadImageOptions = {},
+): Promise<MultimodalPart[]> {
+  if (messages.length === 0) {
+    return [];
+  }
+
+  const parts: MultimodalPart[] = [];
+  const pushText = (text: string) => {
+    if (!text) return;
+    const prev = parts[parts.length - 1];
+    if (prev && prev.type === 'text') {
+      parts[parts.length - 1] = { type: 'text', text: `${prev.text}${text}` };
+    } else {
+      parts.push({ type: 'text', text });
+    }
+  };
+
+  const renderMessageBlocks = async (msg: RequestMessage): Promise<void> => {
+    if (typeof msg.content === 'string') {
+      const trimmed = msg.content.trim();
+      if (trimmed) pushText(trimmed);
+      return;
+    }
+    if (!Array.isArray(msg.content)) return;
+
+    let needsSep = false;
+    for (const rawBlock of msg.content) {
+      if (!rawBlock || typeof rawBlock !== 'object') continue;
+      const block = rawBlock as KnownContentBlock;
+      if (block.type === 'image') {
+        const loaded = await loadImageBlock(block, options);
+        if (loaded) {
+          parts.push({ type: 'image', image: loaded });
+          needsSep = false;
+        } else {
+          const placeholder = formatImagePlaceholder(block);
+          pushText(needsSep ? `\n${placeholder}` : placeholder);
+          needsSep = true;
+        }
+        continue;
+      }
+      const rendered = renderNonImageBlock(block);
+      if (rendered) {
+        pushText(needsSep ? `\n${rendered}` : rendered);
+        needsSep = true;
+      }
+    }
+  };
+
+  if (messages.length === 1 && messages[0].role === 'user') {
+    await renderMessageBlocks(messages[0]);
+  } else {
+    for (let i = 0; i < messages.length; i += 1) {
+      const msg = messages[i];
+      if (i > 0) pushText('\n\n');
+      const { openTag, closeTag } = getMessageTags(msg);
+      pushText(`${openTag}\n`);
+      await renderMessageBlocks(msg);
+      pushText(`\n${closeTag}`);
+    }
+  }
+
+  if (parts.length === 0) {
+    return [];
+  }
+
+  if (parts[0].type === 'text') {
+    parts[0] = {
+      type: 'text',
+      text: `${TRAILING_HOST_CONTEXT_HEADER}\n${parts[0].text}`,
+    };
+  } else {
+    parts.unshift({ type: 'text', text: TRAILING_HOST_CONTEXT_HEADER });
+  }
+
+  return parts;
+}
+
 function getMessageTags(msg: RequestMessage): { openTag: string; closeTag: string } {
   if (msg.role === 'developer') return { openTag: '<developer>', closeTag: '</developer>' };
   if (msg.role === 'user') return { openTag: '<user>', closeTag: '</user>' };
@@ -326,7 +434,7 @@ function renderNonImageBlock(block: KnownContentBlock): string {
   }
 }
 
-function formatImagePlaceholder(block: ImageBlock): string {
+export function formatImagePlaceholder(block: ImageBlock): string {
   const att = block.attachment;
   const name = att?.filename || att?.name || 'image';
   const path = att?.path || att?.filePath;

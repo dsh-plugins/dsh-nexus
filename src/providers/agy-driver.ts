@@ -12,6 +12,7 @@ import {
 } from '../shared/types.js';
 import {
   classifyCliFailureCode,
+  isLlmFailureError,
   type GenerateOptions,
   type RequestMessage,
   type TokenUsage,
@@ -20,8 +21,10 @@ import {
 import { asRecord, extractFirstLine, pickStr, terminateChildProcess, type CliProbeResult, type DriverTurnContext } from './driver-types.js';
 import {
   buildMultimodalTurnInput,
-  resolveImageBlocks,
+  buildTrailingHostContextParts,
+  resolveImageSlots,
   type BuiltMultimodalTurnInput,
+  type MultimodalPart,
 } from './image-loader.js';
 import {
   computeStableHash,
@@ -407,6 +410,7 @@ export class AgyPersistentSession implements ManagedCliSession {
   private awaitingToolResults = false;
   private awaitingToolCallIds: readonly string[] = [];
   private suspendedFailure: Error | undefined;
+  private suspendedAbortCleanup: (() => void) | undefined;
   private exitError: Error | undefined;
   private readonly exitWaiters = new Set<(err: Error) => void>();
 
@@ -480,17 +484,45 @@ export class AgyPersistentSession implements ManagedCliSession {
     return this.suspendedFailure;
   }
 
+  clearSuspendedAbortSignal(): void {
+    const cleanup = this.suspendedAbortCleanup;
+    this.suspendedAbortCleanup = undefined;
+    cleanup?.();
+  }
+
+  attachSuspendedAbortSignal(signal: AbortSignal | undefined): void {
+    this.clearSuspendedAbortSignal();
+    if (!signal) return;
+    const onSuspendedAbort = () => {
+      this.suspendedAbortCleanup = undefined;
+      if (!this.awaitingToolResults || this.closing) return;
+      const reason = 'Request aborted while awaiting tool results';
+      this.suspendedFailure ??= new Error(reason);
+      this.abortInFlight(reason);
+    };
+    if (signal.aborted) {
+      onSuspendedAbort();
+      return;
+    }
+    signal.addEventListener('abort', onSuspendedAbort, { once: true });
+    this.suspendedAbortCleanup = () => {
+      signal.removeEventListener('abort', onSuspendedAbort);
+    };
+  }
+
   enterAwaitingToolResults(callIds: readonly string[]): void {
     this.awaitingToolResults = true;
     this.awaitingToolCallIds = [...callIds];
   }
 
   resumeFromToolWait(): void {
+    this.clearSuspendedAbortSignal();
     this.awaitingToolResults = false;
     this.awaitingToolCallIds = [];
   }
 
   clearInFlightPrompt(): void {
+    this.clearSuspendedAbortSignal();
     this.inFlightPrompt = undefined;
     this.awaitingToolResults = false;
     this.awaitingToolCallIds = [];
@@ -722,22 +754,22 @@ export class AgyPersistentSession implements ManagedCliSession {
       return false;
     }
 
-    const cleanModel = desiredModel?.trim() || undefined;
-    const cleanEffort = desiredEffort?.trim() || undefined;
-    const modelConfig = findAcpConfigOption(this.latestSessionRes.configOptions, 'model');
-    const thoughtConfig = findAcpThoughtConfigOption(this.latestSessionRes.configOptions);
+    const normalized = resolveAgyTargetSelection(
+      this.latestSessionRes,
+      desiredModel,
+      desiredEffort,
+      this.currentModel,
+    );
 
-    let resolvedBaseModel = cleanModel;
-    let inferredEffort: string | undefined;
-    if (modelConfig && cleanModel && !modelConfig.options.some((o) => o.value === cleanModel)) {
-      const m = cleanModel.match(KNOWN_EFFORT_SUFFIX_RE);
-      if (m && modelConfig.options.some((o) => o.value === m[1])) {
-        resolvedBaseModel = m[1];
-        inferredEffort = m[2].toLowerCase();
+    if (normalized.mode === 'legacy') {
+      const targetModel = normalized.targetModel;
+      if (!targetModel || targetModel === this.currentModel) {
+        return true;
       }
+      return false;
     }
 
-    const effectiveEffort = cleanEffort ?? inferredEffort;
+    const { modelConfig, thoughtConfig, resolvedBaseModel, effectiveEffort } = normalized;
     const modelChanged = resolvedBaseModel !== undefined && resolvedBaseModel !== this.currentModel;
     const effortChanged = effectiveEffort !== undefined && effectiveEffort !== this.currentEffort;
 
@@ -869,6 +901,7 @@ export class AgyPersistentSession implements ManagedCliSession {
     const hadInFlightPrompt = Boolean(this.inFlightPrompt && !this.inFlightPrompt.settled);
     this.closing = true;
     this.alive = false;
+    this.clearSuspendedAbortSignal();
     this.awaitingToolResults = false;
     this.awaitingToolCallIds = [];
     this.activeTurn = undefined;
@@ -1125,6 +1158,7 @@ async function runTurnOnPersistentSession(
     readonly mode: 'cold' | 'continue' | 'tool-resume';
     readonly deltaMessages: readonly RequestMessage[];
     readonly toolMessages: readonly RequestMessage[];
+    readonly trailingMessages: readonly RequestMessage[];
     readonly systemPrompt: string;
   },
   options: GenerateOptions,
@@ -1132,12 +1166,12 @@ async function runTurnOnPersistentSession(
   emitter: StreamChunkChannel,
   turnContext?: DriverTurnContext,
 ): Promise<SessionTurnOutcome> {
+  const { session, mode, deltaMessages, toolMessages, trailingMessages, systemPrompt } = ctx;
+  session.clearSuspendedAbortSignal();
   if (options.signal?.aborted) {
     emitter.finishAborted('Request aborted before starting Antigravity turn');
     return { keepSession: false };
   }
-
-  const { session, mode, deltaMessages, toolMessages, systemPrompt } = ctx;
 
   let resolvedToolPayloads: Array<{ callId: string; payload: McpToolCallResultPayload }> | undefined;
   if (mode === 'tool-resume') {
@@ -1150,17 +1184,26 @@ async function runTurnOnPersistentSession(
 
     resolvedToolPayloads = [];
     try {
-      for (const parsed of parsedTools) {
+      const trailingParts: MultimodalPart[] =
+        trailingMessages.length > 0
+          ? await buildTrailingHostContextParts(trailingMessages, {
+              attachments: turnContext?.attachments,
+              signal: options.signal,
+            })
+          : [];
+      for (let i = 0; i < parsedTools.length; i += 1) {
+        const parsed = parsedTools[i];
         const images =
           parsed.images.length > 0
-            ? await resolveImageBlocks(parsed.images, {
+            ? await resolveImageSlots(parsed.images, {
                 attachments: turnContext?.attachments,
                 signal: options.signal,
               })
             : [];
+        const isLast = i === parsedTools.length - 1;
         resolvedToolPayloads.push({
           callId: parsed.callId.trim(),
-          payload: toMcpToolResultPayload(parsed, images),
+          payload: toMcpToolResultPayload(parsed, images, isLast ? trailingParts : []),
         });
       }
     } catch (err) {
@@ -1418,12 +1461,14 @@ async function runTurnOnPersistentSession(
     && session.hasActiveInFlightPrompt()
     && !session.getSuspendedFailure()
   ) {
+    session.attachSuspendedAbortSignal(options.signal);
     return {
       keepSession: true,
       awaitingToolCallIds: suspendedCalls.map((c) => c.id),
       assistantOutput: {
         text: summary.text,
         toolCallIds: summary.toolCallIds,
+        toolCalls: summary.toolCalls,
       },
     };
   }
@@ -1449,6 +1494,19 @@ async function runTurnOnPersistentSession(
       assistantOutput: {
         text: summary.text,
         toolCallIds: summary.toolCallIds,
+        toolCalls: summary.toolCalls,
+      },
+    };
+  }
+
+  if (summary.finishKind === 'tool-calls' && summary.toolCallIds.length > 0) {
+    return {
+      keepSession: false,
+      failedToolBatch: {
+        callIds: summary.toolCallIds,
+        reason:
+          session.getSuspendedFailure()?.message
+          ?? 'Antigravity session/prompt ended before tool results could be resumed',
       },
     };
   }
@@ -1533,7 +1591,9 @@ export async function runAgyStreamTurn(
       });
     } catch (err) {
       if (!emitter.hasEnded) {
-        if (options.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        if (isLlmFailureError(err)) {
+          emitter.finishError(err.failure.code, err.failure.message);
+        } else if (options.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
           emitter.finishAborted('Antigravity request aborted');
         } else {
           const msg = err instanceof Error ? err.message : String(err);
@@ -1903,6 +1963,15 @@ async function applyAgyModelAndEffort(
     try {
       await rpc.request('session/set_model', { sessionId, modelId: plan.legacySetModelId }, 10_000);
       appliedModel = plan.legacySetModelId;
+      const modelsObj = asRecord(latestSessionRes.models);
+      if (Object.keys(modelsObj).length > 0) {
+        latestSessionRes = {
+          ...latestSessionRes,
+          models: { ...modelsObj, currentModelId: plan.legacySetModelId },
+        };
+      } else {
+        latestSessionRes = { ...latestSessionRes, model: plan.legacySetModelId };
+      }
     } catch {
       // ignore legacy set_model failure
     }
@@ -2294,11 +2363,26 @@ export interface AgyModelSelectionPlan {
   legacySetModelId?: string;
 }
 
-export function planAgyModelSelection(
+type ResolvedAgyTargetSelection =
+  | {
+      readonly mode: 'config';
+      readonly modelConfig: ParsedAcpConfigOption | undefined;
+      readonly thoughtConfig: ParsedAcpConfigOption | undefined;
+      readonly resolvedBaseModel: string | undefined;
+      readonly effectiveEffort: string | undefined;
+    }
+  | {
+      readonly mode: 'legacy';
+      readonly targetModel: string | undefined;
+      readonly currentModelId: string | undefined;
+    };
+
+function resolveAgyTargetSelection(
   sessionRes: Record<string, unknown>,
   desiredModel?: string,
   desiredEffort?: string,
-): AgyModelSelectionPlan {
+  currentModelFallback?: string,
+): ResolvedAgyTargetSelection {
   const cleanModel = desiredModel?.trim() || undefined;
   const cleanEffort = desiredEffort?.trim() || undefined;
   const modelConfig = findAcpConfigOption(sessionRes.configOptions, 'model');
@@ -2316,25 +2400,33 @@ export function planAgyModelSelection(
       }
     }
 
-    const effectiveEffort = cleanEffort ?? inferredEffort;
-    const modelStep =
-      resolvedBaseModel && resolvedBaseModel !== modelConfig.currentValue
-        ? { configId: modelConfig.id, value: resolvedBaseModel }
-        : undefined;
-
     return {
-      ...(modelStep ? { modelConfigStep: modelStep } : {}),
-      ...(thoughtConfig ? { thoughtConfigId: thoughtConfig.id } : {}),
-      ...(effectiveEffort && effectiveEffort !== thoughtConfig?.currentValue ? { effortValue: effectiveEffort } : {}),
+      mode: 'config',
+      modelConfig,
+      thoughtConfig,
+      resolvedBaseModel,
+      effectiveEffort: cleanEffort ?? inferredEffort,
+    };
+  }
+
+  if (modelConfig || thoughtConfig) {
+    return {
+      mode: 'config',
+      modelConfig,
+      thoughtConfig,
+      resolvedBaseModel: cleanModel,
+      effectiveEffort: cleanEffort,
     };
   }
 
   const modelsObj = asRecord(sessionRes.models);
   const availableModelsRaw = Array.isArray(modelsObj.availableModels) ? modelsObj.availableModels : [];
   const availableIds = new Set(
-    availableModelsRaw.map((item) => pickStr(asRecord(item).modelId, asRecord(item).id)).filter((x): x is string => Boolean(x)),
+    availableModelsRaw
+      .map((item) => pickStr(asRecord(item).modelId, asRecord(item).id))
+      .filter((x): x is string => Boolean(x)),
   );
-  const currentModelId = pickStr(modelsObj.currentModelId);
+  const currentModelId = pickStr(modelsObj.currentModelId, sessionRes.model, currentModelFallback);
 
   let targetLegacyModel: string | undefined;
   if (cleanModel && cleanEffort) {
@@ -2351,8 +2443,46 @@ export function planAgyModelSelection(
     }
   }
 
-  if (targetLegacyModel && targetLegacyModel !== currentModelId && targetLegacyModel !== sessionRes.model) {
-    return { legacySetModelId: targetLegacyModel };
+  return {
+    mode: 'legacy',
+    targetModel: targetLegacyModel,
+    currentModelId,
+  };
+}
+
+export function planAgyModelSelection(
+  sessionRes: Record<string, unknown>,
+  desiredModel?: string,
+  desiredEffort?: string,
+): AgyModelSelectionPlan {
+  const resolved = resolveAgyTargetSelection(sessionRes, desiredModel, desiredEffort);
+
+  if (resolved.mode === 'config') {
+    const { modelConfig, thoughtConfig, resolvedBaseModel, effectiveEffort } = resolved;
+    if (modelConfig && modelConfig.options.length > 0) {
+      const modelStep =
+        resolvedBaseModel && resolvedBaseModel !== modelConfig.currentValue
+          ? { configId: modelConfig.id, value: resolvedBaseModel }
+          : undefined;
+
+      return {
+        ...(modelStep ? { modelConfigStep: modelStep } : {}),
+        ...(thoughtConfig ? { thoughtConfigId: thoughtConfig.id } : {}),
+        ...(effectiveEffort && effectiveEffort !== thoughtConfig?.currentValue ? { effortValue: effectiveEffort } : {}),
+      };
+    }
+    return {
+      ...(thoughtConfig ? { thoughtConfigId: thoughtConfig.id } : {}),
+      ...(effectiveEffort && effectiveEffort !== thoughtConfig?.currentValue ? { effortValue: effectiveEffort } : {}),
+    };
+  }
+
+  if (
+    resolved.targetModel
+    && resolved.targetModel !== resolved.currentModelId
+    && resolved.targetModel !== sessionRes.model
+  ) {
+    return { legacySetModelId: resolved.targetModel };
   }
 
   return {};

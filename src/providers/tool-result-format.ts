@@ -1,5 +1,6 @@
 import type { McpToolCallResultPayload, McpToolResultContent } from '../bridge/mcp-tool-bridge.js';
 import type { ImageBlock, KnownContentBlock, RequestMessage, ToolSchema } from './dsh-llm-types.js';
+import type { MultimodalPart } from './image-loader.js';
 import { getToolMessageCallId } from './prompt-serializer.js';
 
 export interface ResolvedImageData {
@@ -7,11 +8,16 @@ export interface ResolvedImageData {
   readonly mediaType: string;
 }
 
+export type ParsedToolResultPart =
+  | { readonly type: 'text'; readonly text: string }
+  | { readonly type: 'image'; readonly block: ImageBlock };
+
 export interface ParsedToolResultMessage {
   readonly callId: string;
   readonly isError: boolean;
   readonly text: string;
   readonly images: readonly ImageBlock[];
+  readonly parts: readonly ParsedToolResultPart[];
 }
 
 export type CodexDynamicToolContentItem =
@@ -80,28 +86,40 @@ export function parseToolResultMessage(msg: RequestMessage): ParsedToolResultMes
   const isError = Boolean(msg.isError || msg.source?.isError);
   const images: ImageBlock[] = [];
   const textParts: string[] = [];
+  const parts: ParsedToolResultPart[] = [];
+
+  const pushText = (text: string) => {
+    textParts.push(text);
+    const prev = parts[parts.length - 1];
+    if (prev && prev.type === 'text') {
+      parts[parts.length - 1] = { type: 'text', text: `${prev.text}\n${text}` };
+    } else {
+      parts.push({ type: 'text', text });
+    }
+  };
 
   if (typeof msg.content === 'string') {
     if (msg.content.length > 0) {
-      textParts.push(msg.content);
+      pushText(msg.content);
     }
   } else if (Array.isArray(msg.content)) {
     for (const rawBlock of msg.content) {
       if (!rawBlock || typeof rawBlock !== 'object') continue;
       const block = rawBlock as KnownContentBlock;
       if (block.type === 'text' && typeof block.text === 'string' && block.text.length > 0) {
-        textParts.push(block.text);
+        pushText(block.text);
       } else if (block.type === 'image') {
         images.push(block);
+        parts.push({ type: 'image', block });
       } else if (block.type === 'file') {
         const att = block.attachment;
         const name = att?.filename || att?.name || 'file';
         const path = att?.path || att?.filePath;
-        textParts.push(`[File attachment: ${name}${path ? ` (path=${path})` : ''}]`);
+        pushText(`[File attachment: ${name}${path ? ` (path=${path})` : ''}]`);
       } else {
         const rec = rawBlock as Record<string, unknown>;
         if (typeof rec.text === 'string' && rec.text.length > 0) {
-          textParts.push(rec.text);
+          pushText(rec.text);
         }
       }
     }
@@ -112,29 +130,74 @@ export function parseToolResultMessage(msg: RequestMessage): ParsedToolResultMes
     isError,
     text: textParts.join('\n').trim(),
     images,
+    parts,
   };
 }
 
 export function toCodexDynamicToolResponse(
   parsed: ParsedToolResultMessage,
-  resolvedImages: readonly ResolvedImageData[] = [],
+  resolvedImages: readonly (ResolvedImageData | undefined)[] = [],
+  trailingParts: readonly MultimodalPart[] = [],
 ): CodexDynamicToolResponse {
   const contentItems: CodexDynamicToolContentItem[] = [];
-  if (parsed.text) {
-    contentItems.push({ type: 'inputText', text: parsed.text });
+  const pushTextItem = (text: string, sep = '\n') => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    const prev = contentItems[contentItems.length - 1];
+    if (prev && prev.type === 'inputText') {
+      contentItems[contentItems.length - 1] = { type: 'inputText', text: `${prev.text}${sep}${trimmed}` };
+    } else {
+      contentItems.push({ type: 'inputText', text: trimmed });
+    }
+  };
+
+  if (Array.isArray(parsed.parts) && parsed.parts.length > 0) {
+    let imageIdx = 0;
+    for (const part of parsed.parts) {
+      if (part.type === 'text') {
+        pushTextItem(part.text);
+        continue;
+      }
+      const img = resolvedImages[imageIdx++];
+      if (img) {
+        contentItems.push({
+          type: 'inputImage',
+          imageUrl: `data:${img.mediaType};base64,${img.base64}`,
+        });
+      }
+    }
+  } else {
+    if (parsed.text) {
+      contentItems.push({ type: 'inputText', text: parsed.text });
+    }
+    for (const img of resolvedImages) {
+      if (!img) continue;
+      contentItems.push({
+        type: 'inputImage',
+        imageUrl: `data:${img.mediaType};base64,${img.base64}`,
+      });
+    }
   }
-  for (const img of resolvedImages) {
-    contentItems.push({
-      type: 'inputImage',
-      imageUrl: `data:${img.mediaType};base64,${img.base64}`,
-    });
-  }
+
   if (contentItems.length === 0) {
     contentItems.push({
       type: 'inputText',
       text: parsed.isError ? '(tool error with empty output)' : '(empty output)',
     });
   }
+
+  for (let i = 0; i < trailingParts.length; i += 1) {
+    const part = trailingParts[i];
+    if (part.type === 'text') {
+      pushTextItem(part.text, i === 0 ? '\n\n' : '\n');
+    } else {
+      contentItems.push({
+        type: 'inputImage',
+        imageUrl: `data:${part.image.mediaType};base64,${part.image.base64}`,
+      });
+    }
+  }
+
   return {
     contentItems,
     success: !parsed.isError,
@@ -143,25 +206,71 @@ export function toCodexDynamicToolResponse(
 
 export function toMcpToolResultPayload(
   parsed: ParsedToolResultMessage,
-  resolvedImages: readonly ResolvedImageData[] = [],
+  resolvedImages: readonly (ResolvedImageData | undefined)[] = [],
+  trailingParts: readonly MultimodalPart[] = [],
 ): McpToolCallResultPayload {
   const content: McpToolResultContent[] = [];
-  if (parsed.text) {
-    content.push({ type: 'text', text: parsed.text });
+  const pushTextItem = (text: string, sep = '\n') => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    const prev = content[content.length - 1];
+    if (prev && prev.type === 'text') {
+      content[content.length - 1] = { type: 'text', text: `${prev.text}${sep}${trimmed}` };
+    } else {
+      content.push({ type: 'text', text: trimmed });
+    }
+  };
+
+  if (Array.isArray(parsed.parts) && parsed.parts.length > 0) {
+    let imageIdx = 0;
+    for (const part of parsed.parts) {
+      if (part.type === 'text') {
+        pushTextItem(part.text);
+        continue;
+      }
+      const img = resolvedImages[imageIdx++];
+      if (img) {
+        content.push({
+          type: 'image',
+          data: img.base64,
+          mimeType: img.mediaType,
+        });
+      }
+    }
+  } else {
+    if (parsed.text) {
+      content.push({ type: 'text', text: parsed.text });
+    }
+    for (const img of resolvedImages) {
+      if (!img) continue;
+      content.push({
+        type: 'image',
+        data: img.base64,
+        mimeType: img.mediaType,
+      });
+    }
   }
-  for (const img of resolvedImages) {
-    content.push({
-      type: 'image',
-      data: img.base64,
-      mimeType: img.mediaType,
-    });
-  }
+
   if (content.length === 0) {
     content.push({
       type: 'text',
       text: parsed.isError ? '(tool error with empty output)' : '(empty output)',
     });
   }
+
+  for (let i = 0; i < trailingParts.length; i += 1) {
+    const part = trailingParts[i];
+    if (part.type === 'text') {
+      pushTextItem(part.text, i === 0 ? '\n\n' : '\n');
+    } else {
+      content.push({
+        type: 'image',
+        data: part.image.base64,
+        mimeType: part.image.mediaType,
+      });
+    }
+  }
+
   return {
     content,
     isError: parsed.isError,

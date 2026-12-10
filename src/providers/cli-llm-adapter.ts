@@ -123,6 +123,7 @@ export class CliLlmAdapter implements LlmAdapterLike {
     return {
       width: Math.min(Math.max(1, image.width), DEFAULT_IMAGE_MAX_DIMENSION),
       height: Math.min(Math.max(1, image.height), DEFAULT_IMAGE_MAX_DIMENSION),
+      maxBytes: DEFAULT_IMAGE_MAX_BYTES,
       maxImageBytes: DEFAULT_IMAGE_MAX_BYTES,
       imageTargetBytes: targetBytes,
     };

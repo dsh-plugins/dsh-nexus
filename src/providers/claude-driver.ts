@@ -13,6 +13,7 @@ import { TailRingBuffer } from '../cli/line-rpc.js';
 import type { DiscoveredCliModel } from '../shared/types.js';
 import {
   classifyCliFailureCode,
+  isLlmFailureError,
   type AttachmentStoreLike,
   type GenerateOptions,
   type RequestMessage,
@@ -21,8 +22,10 @@ import {
 import { asRecord, extractFirstLine, pickPositiveInt, pickStr, terminateChildProcess, type CliProbeResult, type DriverTurnContext } from './driver-types.js';
 import {
   buildMultimodalTurnInput,
-  resolveImageBlocks,
+  buildTrailingHostContextParts,
+  resolveImageSlots,
   type BuiltMultimodalTurnInput,
+  type MultimodalPart,
 } from './image-loader.js';
 import {
   computeStableHash,
@@ -292,6 +295,7 @@ export interface ClaudeTurnExecutionParams {
 export interface ClaudeToolResumeParams {
   readonly options: GenerateOptions;
   readonly toolMessages: readonly RequestMessage[];
+  readonly trailingMessages?: readonly RequestMessage[];
   readonly timeoutMs: number;
   readonly emitter: StreamChunkChannel;
   readonly attachments?: AttachmentStoreLike;
@@ -327,6 +331,10 @@ function handleTurnStartupError(
   emitter: StreamChunkChannel,
 ): void {
   if (emitter.hasEnded) return;
+  if (isLlmFailureError(err)) {
+    emitter.finishError(err.failure.code, err.failure.message);
+    return;
+  }
   if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
     const msg = err instanceof Error && err.message ? err.message : 'Claude request aborted';
     emitter.finishAborted(msg);
@@ -387,6 +395,7 @@ export class ClaudePersistentSession implements ManagedCliSession {
   private awaitingToolCallIds: string[] = [];
   private disconnectedDuringSuspend = false;
   private suspendFailureReason: string | undefined;
+  private suspendedAbortCleanup: (() => void) | undefined;
   private disposePromise: Promise<void> | undefined;
 
   constructor(init: ClaudeSessionInitOptions) {
@@ -619,7 +628,8 @@ export class ClaudePersistentSession implements ManagedCliSession {
   }
 
   async resumeToolTurn(params: ClaudeToolResumeParams): Promise<SessionTurnOutcome> {
-    const { options, toolMessages, timeoutMs, emitter, attachments, onClaudeRateLimit } = params;
+    const { options, toolMessages, trailingMessages, timeoutMs, emitter, attachments, onClaudeRateLimit } = params;
+    this.clearSuspendedAbortSignal();
 
     if (options.signal?.aborted) {
       this.clearSuspendState();
@@ -688,14 +698,23 @@ export class ClaudePersistentSession implements ManagedCliSession {
 
     const resolvedEntries: Array<{ callId: string; payload: McpToolCallResultPayload }> = [];
     try {
-      for (const parsed of parsedResults) {
-        const images = await resolveImageBlocks(parsed.images, {
+      const trailingParts: MultimodalPart[] =
+        trailingMessages && trailingMessages.length > 0
+          ? await buildTrailingHostContextParts(trailingMessages, {
+              attachments,
+              signal: options.signal,
+            })
+          : [];
+      for (let i = 0; i < parsedResults.length; i += 1) {
+        const parsed = parsedResults[i];
+        const images = await resolveImageSlots(parsed.images, {
           attachments,
           signal: options.signal,
         });
+        const isLast = i === parsedResults.length - 1;
         resolvedEntries.push({
           callId: parsed.callId,
-          payload: toMcpToolResultPayload(parsed, images),
+          payload: toMcpToolResultPayload(parsed, images, isLast ? trailingParts : []),
         });
       }
     } catch (err) {
@@ -1059,19 +1078,33 @@ export class ClaudePersistentSession implements ManagedCliSession {
       }
     }
 
+    const summary = emitter.getEmittedSummary();
     if (keepSession && this.isProcessHealthy()) {
-      const summary = emitter.getEmittedSummary();
+      if (outcomeAwaitingIds.length > 0) {
+        this.attachSuspendedAbortSignal(options.signal);
+      }
       return {
         keepSession: true,
         awaitingToolCallIds: outcomeAwaitingIds,
         assistantOutput: {
           text: summary.text,
           toolCallIds: summary.toolCallIds,
+          toolCalls: summary.toolCalls,
         },
       };
     }
 
+    const failedReason = this.suspendFailureReason;
     this.clearSuspendState();
+    if (this.toolBridgeMode === 'deferred' && summary.finishKind === 'tool-calls' && summary.toolCallIds.length > 0) {
+      return {
+        keepSession: false,
+        failedToolBatch: {
+          callIds: summary.toolCallIds,
+          reason: failedReason || 'Claude session ended before tool results could be resumed',
+        },
+      };
+    }
     return { keepSession: false };
   }
 
@@ -1111,7 +1144,38 @@ export class ClaudePersistentSession implements ManagedCliSession {
     return this.disposePromise;
   }
 
+  private clearSuspendedAbortSignal(): void {
+    const cleanup = this.suspendedAbortCleanup;
+    this.suspendedAbortCleanup = undefined;
+    cleanup?.();
+  }
+
+  private attachSuspendedAbortSignal(signal: AbortSignal | undefined): void {
+    this.clearSuspendedAbortSignal();
+    if (!signal) return;
+    const onSuspendedAbort = () => {
+      this.suspendedAbortCleanup = undefined;
+      if (!this.awaitingToolResults || this.disposed) return;
+      const reason = 'Request aborted while awaiting tool results';
+      this.markSuspendFailure(reason);
+      if (this.toolBridgeMode === 'deferred') {
+        this.bridge?.cancelActiveBatch(reason);
+        this.bridge?.rejectAllPendingCalls(reason);
+      }
+      this.sendBestEffortInterrupt();
+    };
+    if (signal.aborted) {
+      onSuspendedAbort();
+      return;
+    }
+    signal.addEventListener('abort', onSuspendedAbort, { once: true });
+    this.suspendedAbortCleanup = () => {
+      signal.removeEventListener('abort', onSuspendedAbort);
+    };
+  }
+
   private clearSuspendState(): void {
+    this.clearSuspendedAbortSignal();
     this.awaitingToolResults = false;
     this.awaitingToolCallIds = [];
     this.disconnectedDuringSuspend = false;
@@ -1401,11 +1465,12 @@ export async function runClaudeStreamTurn(
         await session.start(options.signal, initTimeoutMs);
         return session;
       },
-      runTurn: async ({ session, mode, deltaMessages, toolMessages }) => {
+      runTurn: async ({ session, mode, deltaMessages, toolMessages, trailingMessages }) => {
         if (mode === 'tool-resume') {
           return session.resumeToolTurn({
             options,
             toolMessages,
+            trailingMessages,
             timeoutMs,
             emitter,
             attachments: turnContext?.attachments,
