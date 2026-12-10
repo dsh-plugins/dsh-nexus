@@ -1,7 +1,8 @@
+import type { ChildProcess } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { BridgeToolServer } from '../bridge/mcp-tool-bridge.js';
+import { BridgeToolServer, type CapturedToolCall, type McpToolCallResultPayload } from '../bridge/mcp-tool-bridge.js';
 import { execCliFile, spawnCli } from '../cli/cli-spawn.js';
 import { LineRpcChannel, TailRingBuffer, type JsonRpcMessage } from '../cli/line-rpc.js';
 import {
@@ -9,10 +10,42 @@ import {
   type DiscoveredCliModel,
   type DiscoveredReasoningEffort,
 } from '../shared/types.js';
-import { classifyCliFailureCode, type GenerateOptions } from './dsh-llm-types.js';
-import { asRecord, extractFirstLine, pickStr, terminateChildProcess, type CliProbeResult } from './driver-types.js';
-import { createStopSequenceFilter, serializeGenerateOptions } from './prompt-serializer.js';
+import {
+  classifyCliFailureCode,
+  isLlmFailureError,
+  type GenerateOptions,
+  type RequestMessage,
+  type TokenUsage,
+  type ToolSchema,
+} from './dsh-llm-types.js';
+import { asRecord, extractFirstLine, pickStr, terminateChildProcess, type CliProbeResult, type DriverTurnContext } from './driver-types.js';
+import {
+  buildMultimodalTurnInput,
+  buildTrailingHostContextParts,
+  resolveImageSlots,
+  type BuiltMultimodalTurnInput,
+  type MultimodalPart,
+} from './image-loader.js';
+import {
+  computeStableHash,
+  computeToolsFingerprint,
+  createStopSequenceFilter,
+  extractSystemAndMessages,
+  type StopSequenceFilter,
+} from './prompt-serializer.js';
+import { CliSessionManager, type ManagedCliSession, type SessionTurnOutcome } from './session-manager.js';
 import type { StreamChunkChannel } from './stream-emitter.js';
+import {
+  parseToolResultMessage,
+  toMcpToolResultPayload,
+  type ParsedToolResultMessage,
+} from './tool-result-format.js';
+
+export const DEFAULT_AGY_CONTEXT_WINDOW = 1_048_576;
+
+export type AgyAcpPromptBlock =
+  | { readonly type: 'text'; readonly text: string }
+  | { readonly type: 'image'; readonly data: string; readonly mimeType: string };
 
 export const FALLBACK_AGY_MODELS: readonly DiscoveredCliModel[] = [
   {
@@ -78,11 +111,14 @@ export async function probeAgyCli(binPath?: string, envJson = ''): Promise<CliPr
 
   try {
     const parsed = await probeLiveAgyModels(command, env);
+    const defaultContextWindow = parsed.observedContextWindow ?? DEFAULT_AGY_CONTEXT_WINDOW;
     if (parsed.models.length > 0) {
       return {
         installed: true,
         ...(version ? { version } : {}),
         executable,
+        supportsImageInput: parsed.supportsImageInput,
+        defaultContextWindow,
         models: parsed.models,
       };
     }
@@ -90,6 +126,8 @@ export async function probeAgyCli(binPath?: string, envJson = ''): Promise<CliPr
       installed: true,
       ...(version ? { version } : {}),
       executable,
+      supportsImageInput: parsed.supportsImageInput,
+      defaultContextWindow,
       error: 'agy acp 未返回可用模型，已使用默认列表。',
       models: [...FALLBACK_AGY_MODELS],
     };
@@ -98,6 +136,7 @@ export async function probeAgyCli(binPath?: string, envJson = ''): Promise<CliPr
       installed: true,
       ...(version ? { version } : {}),
       executable,
+      defaultContextWindow: DEFAULT_AGY_CONTEXT_WINDOW,
       error: `实时探测 AGY 模型列表失败，已回退默认列表：${err instanceof Error ? err.message : String(err)}`,
       models: [...FALLBACK_AGY_MODELS],
     };
@@ -111,6 +150,8 @@ async function probeLiveAgyModels(
   models: DiscoveredCliModel[];
   defaultModelId?: string;
   defaultReasoningEffort?: string;
+  supportsImageInput: boolean;
+  observedContextWindow?: number;
 }> {
   const { child } = spawnCli(command, ['acp'], { cwd: tmpdir(), env });
 
@@ -126,6 +167,7 @@ async function probeLiveAgyModels(
   let rpc: LineRpcChannel | undefined;
   let onError: ((err: Error) => void) | undefined;
   let onExit: ((code: number | null, signal: NodeJS.Signals | null) => void) | undefined;
+  let observedContextWindow: number | undefined;
 
   try {
     const earlyExit = new Promise<never>((_resolve, reject) => {
@@ -142,8 +184,25 @@ async function probeLiveAgyModels(
       child.once('exit', onExit);
     });
 
-    rpc = new LineRpcChannel(child.stdout, child.stdin, () => {}, () => {});
-    await Promise.race([
+    rpc = new LineRpcChannel(
+      child.stdout,
+      child.stdin,
+      (msg) => {
+        if (msg.method === 'session/update') {
+          const update = asRecord(asRecord(msg.params).update);
+          if (
+            update.sessionUpdate === 'usage_update'
+            && typeof update.size === 'number'
+            && Number.isFinite(update.size)
+            && update.size > 0
+          ) {
+            observedContextWindow = Math.trunc(update.size);
+          }
+        }
+      },
+      () => {},
+    );
+    const initRes = await Promise.race([
       rpc.request(
         'initialize',
         {
@@ -155,6 +214,8 @@ async function probeLiveAgyModels(
       ),
       earlyExit,
     ]);
+    const supportsImageInput =
+      asRecord(asRecord(asRecord(initRes).agentCapabilities).promptCapabilities).image === true;
 
     const sessionRes = await Promise.race([
       rpc.request('session/new', { cwd: tmpdir(), mcpServers: [] }, 10_000),
@@ -207,10 +268,19 @@ async function probeLiveAgyModels(
         }
         enriched.push(model);
       }
-      return { ...parsed, models: enriched };
+      return {
+        ...parsed,
+        models: enriched,
+        supportsImageInput,
+        ...(observedContextWindow !== undefined ? { observedContextWindow } : {}),
+      };
     }
 
-    return parsed;
+    return {
+      ...parsed,
+      supportsImageInput,
+      ...(observedContextWindow !== undefined ? { observedContextWindow } : {}),
+    };
   } finally {
     if (onError) child.removeListener('error', onError);
     if (onExit) child.removeListener('exit', onExit);
@@ -219,12 +289,1248 @@ async function probeLiveAgyModels(
   }
 }
 
+function pickFiniteNumber(...values: unknown[]): number | undefined {
+  for (const val of values) {
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      return val;
+    }
+  }
+  return undefined;
+}
+
+export function extractAgyUsage(promptRes: Record<string, unknown>): TokenUsage | undefined {
+  const usageObj = asRecord(promptRes.usage);
+  const inputTokens = pickFiniteNumber(usageObj.inputTokens);
+  const outputTokens = pickFiniteNumber(usageObj.outputTokens);
+  const totalTokens = pickFiniteNumber(usageObj.totalTokens);
+  const cacheReadTokens = pickFiniteNumber(usageObj.cachedReadTokens, usageObj.cacheReadTokens);
+  const cacheWriteTokens = pickFiniteNumber(usageObj.cachedWriteTokens, usageObj.cacheWriteTokens);
+  const reasoningTokens = pickFiniteNumber(usageObj.thoughtTokens, usageObj.reasoningTokens);
+
+  if (inputTokens === undefined && outputTokens === undefined && totalTokens === undefined) {
+    return undefined;
+  }
+
+  return {
+    inputTokens: inputTokens ?? 0,
+    outputTokens: outputTokens ?? 0,
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
+    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+    ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+  };
+}
+
+export interface AgyUsageUpdateSnapshot {
+  readonly used?: number;
+  readonly size?: number;
+}
+
+const MAX_SET_TIMEOUT_MS = 2_147_483_647;
+const MIN_LONG_LIVED_PROMPT_RPC_TIMEOUT_MS = 60 * 60 * 1_000;
+
+interface InFlightAgyPrompt {
+  readonly promise: Promise<Record<string, unknown>>;
+  settled: boolean;
+  result?: Record<string, unknown>;
+  error?: Error;
+}
+
+interface ActiveAgyTurn {
+  readonly emitter: StreamChunkChannel;
+  readonly stopFilter: StopSequenceFilter;
+  readonly onStopHit: () => void;
+  readonly onPromptResolved: (result: Record<string, unknown>) => void;
+  readonly onPromptRejected: (err: Error) => void;
+  readonly onProcessExit: (err: Error) => void;
+  readonly onBridgeDisconnect: (callId: string) => void;
+}
+
+function handleAgyServerRequest(
+  rpc: LineRpcChannel | undefined,
+  bridge: BridgeToolServer | undefined,
+  id: string | number,
+  method: string,
+  params: Record<string, unknown>,
+): void {
+  if (method === 'session/request_permission') {
+    const toolCall = asRecord(params.toolCall);
+    const optionsRaw = Array.isArray(params.options) ? params.options : [];
+    const allowOpts = optionsRaw.filter((o) => {
+      const k = asRecord(o).kind;
+      return k === 'allow_once' || k === 'allow_always';
+    });
+    const rejectOpt = optionsRaw.find((o) => {
+      const k = asRecord(o).kind;
+      return k === 'reject_once' || k === 'reject_always';
+    });
+
+    const isBridgeCall = Boolean(bridge && isBridgePermissionCall(toolCall, bridge));
+    if (isBridgeCall) {
+      const preferred = allowOpts.find((o) => asRecord(o).kind === 'allow_always') ?? allowOpts[0];
+      const optionId = getAcpOptionId(preferred);
+      rpc?.replyResult(id, {
+        outcome: optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' },
+      });
+      return;
+    }
+
+    const rejectId = getAcpOptionId(rejectOpt);
+    rpc?.replyResult(id, {
+      outcome: rejectId ? { outcome: 'selected', optionId: rejectId } : { outcome: 'cancelled' },
+    });
+    return;
+  }
+
+  rpc?.replyError(id, -32601, `Unsupported ACP server request: ${method}`);
+}
+
+export class AgyPersistentSession implements ManagedCliSession {
+  readonly kind = 'agy' as const;
+  readonly providerId: string;
+  readonly sessionId: string;
+  readonly remoteSessionId: string;
+  readonly pid: number | undefined;
+  readonly sessionSignature: string;
+  readonly tempDir: string;
+  readonly bridge: BridgeToolServer | undefined;
+
+  private readonly child: ChildProcess;
+  private readonly rpc: LineRpcChannel;
+  private readonly stderrTail: TailRingBuffer;
+  private latestSessionRes: Record<string, unknown>;
+  private currentModel: string | undefined;
+  private currentEffort: string | undefined;
+  private usageUpdate: AgyUsageUpdateSnapshot | undefined;
+  private alive = true;
+  private closing = false;
+  private disposePromise: Promise<void> | undefined;
+  private activeTurn: ActiveAgyTurn | undefined;
+  private inFlightPrompt: InFlightAgyPrompt | undefined;
+  private awaitingToolResults = false;
+  private awaitingToolCallIds: readonly string[] = [];
+  private suspendedFailure: Error | undefined;
+  private suspendedAbortCleanup: (() => void) | undefined;
+  private exitError: Error | undefined;
+  private readonly exitWaiters = new Set<(err: Error) => void>();
+
+  constructor(params: {
+    readonly providerId: string;
+    readonly sessionId: string;
+    readonly remoteSessionId: string;
+    readonly sessionSignature: string;
+    readonly child: ChildProcess;
+    readonly rpc: LineRpcChannel;
+    readonly tempDir: string;
+    readonly bridge: BridgeToolServer | undefined;
+    readonly stderrTail: TailRingBuffer;
+    readonly latestSessionRes: Record<string, unknown>;
+    readonly currentModel?: string;
+    readonly currentEffort?: string;
+  }) {
+    this.providerId = params.providerId;
+    this.sessionId = params.sessionId;
+    this.remoteSessionId = params.remoteSessionId;
+    this.pid = params.child.pid;
+    this.sessionSignature = params.sessionSignature;
+    this.child = params.child;
+    this.rpc = params.rpc;
+    this.tempDir = params.tempDir;
+    this.bridge = params.bridge;
+    this.stderrTail = params.stderrTail;
+    this.latestSessionRes = params.latestSessionRes;
+    this.currentModel = params.currentModel;
+    this.currentEffort = params.currentEffort;
+  }
+
+  get lastUsageUpdate(): AgyUsageUpdateSnapshot | undefined {
+    return this.usageUpdate;
+  }
+
+  get stderrSummary(): string {
+    return this.stderrTail.summary();
+  }
+
+  isProcessAlive(): boolean {
+    return (
+      this.alive
+      && !this.closing
+      && this.child.exitCode === null
+      && this.child.signalCode === null
+      && !this.child.killed
+    );
+  }
+
+  isAlive(): boolean {
+    if (this.closing) return false;
+    // Keep the session entry eligible for tool-resume while awaiting tool results so that
+    // a mid-suspension process exit or MCP disconnect surfaces an explicit TRANSPORT error
+    // on Turn 1B instead of silently rebuilding and re-running side-effecting tools.
+    if (this.awaitingToolResults) {
+      return true;
+    }
+    return this.isProcessAlive() && !this.suspendedFailure;
+  }
+
+  getInFlightPrompt(): InFlightAgyPrompt | undefined {
+    return this.inFlightPrompt;
+  }
+
+  hasActiveInFlightPrompt(): boolean {
+    return Boolean(this.inFlightPrompt && !this.inFlightPrompt.settled);
+  }
+
+  getSuspendedFailure(): Error | undefined {
+    return this.suspendedFailure;
+  }
+
+  clearSuspendedAbortSignal(): void {
+    const cleanup = this.suspendedAbortCleanup;
+    this.suspendedAbortCleanup = undefined;
+    cleanup?.();
+  }
+
+  attachSuspendedAbortSignal(signal: AbortSignal | undefined): void {
+    this.clearSuspendedAbortSignal();
+    if (!signal) return;
+    const onSuspendedAbort = () => {
+      this.suspendedAbortCleanup = undefined;
+      if (!this.awaitingToolResults || this.closing) return;
+      const reason = 'Request aborted while awaiting tool results';
+      this.suspendedFailure ??= new Error(reason);
+      this.abortInFlight(reason);
+    };
+    if (signal.aborted) {
+      onSuspendedAbort();
+      return;
+    }
+    signal.addEventListener('abort', onSuspendedAbort, { once: true });
+    this.suspendedAbortCleanup = () => {
+      signal.removeEventListener('abort', onSuspendedAbort);
+    };
+  }
+
+  enterAwaitingToolResults(callIds: readonly string[]): void {
+    this.awaitingToolResults = true;
+    this.awaitingToolCallIds = [...callIds];
+  }
+
+  resumeFromToolWait(): void {
+    this.clearSuspendedAbortSignal();
+    this.awaitingToolResults = false;
+    this.awaitingToolCallIds = [];
+  }
+
+  clearInFlightPrompt(): void {
+    this.clearSuspendedAbortSignal();
+    this.inFlightPrompt = undefined;
+    this.awaitingToolResults = false;
+    this.awaitingToolCallIds = [];
+  }
+
+  validateToolResume(parsedCalls: readonly ParsedToolResultMessage[]): { ok: true } | { ok: false; reason: string } {
+    if (this.suspendedFailure) {
+      return { ok: false, reason: this.suspendedFailure.message };
+    }
+    if (!this.isProcessAlive()) {
+      return {
+        ok: false,
+        reason: this.exitError?.message ?? 'Antigravity process exited while awaiting tool results',
+      };
+    }
+    if (!this.inFlightPrompt || this.inFlightPrompt.settled) {
+      return {
+        ok: false,
+        reason:
+          this.inFlightPrompt?.error?.message
+          ?? 'Antigravity session/prompt ended unexpectedly while awaiting tool results',
+      };
+    }
+    if (!this.bridge) {
+      return { ok: false, reason: 'Antigravity MCP bridge is unavailable while resuming tool results' };
+    }
+    if (parsedCalls.length === 0) {
+      return { ok: false, reason: 'No tool result messages supplied for Antigravity tool-resume' };
+    }
+
+    const providedIds = new Set<string>();
+    for (const parsed of parsedCalls) {
+      const callId = parsed.callId.trim();
+      if (!callId) {
+        return { ok: false, reason: 'Tool result message is missing callId for Antigravity tool-resume' };
+      }
+      if (!this.bridge.isPendingCallAlive(callId)) {
+        return {
+          ok: false,
+          reason: `Suspended MCP tool call "${callId}" is no longer alive (client disconnected or expired)`,
+        };
+      }
+      providedIds.add(callId);
+    }
+
+    for (const expectedId of this.awaitingToolCallIds) {
+      if (!providedIds.has(expectedId) || !this.bridge.isPendingCallAlive(expectedId)) {
+        return {
+          ok: false,
+          reason: `Expected suspended MCP tool call "${expectedId}" is missing or no longer alive`,
+        };
+      }
+    }
+
+    return { ok: true };
+  }
+
+  setActiveTurn(turn: ActiveAgyTurn): void {
+    this.activeTurn = turn;
+  }
+
+  clearActiveTurn(turn: ActiveAgyTurn): void {
+    if (this.activeTurn === turn) {
+      this.activeTurn = undefined;
+    }
+  }
+
+  handleIncomingMessage(msg: JsonRpcMessage): void {
+    if (!msg.method) return;
+    const params = asRecord(msg.params);
+
+    if (msg.id !== undefined) {
+      handleAgyServerRequest(this.rpc, this.bridge, msg.id, msg.method, params);
+      return;
+    }
+
+    if (msg.method === 'session/update') {
+      const update = asRecord(params.update);
+      const kind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : '';
+
+      if (kind === 'usage_update') {
+        const used = pickFiniteNumber(update.used);
+        const size = pickFiniteNumber(update.size);
+        if (used !== undefined || size !== undefined) {
+          this.usageUpdate = {
+            ...(used !== undefined ? { used } : {}),
+            ...(size !== undefined ? { size } : {}),
+          };
+        }
+        return;
+      }
+
+      const turn = this.activeTurn;
+      if (!turn || turn.emitter.hasEnded) return;
+
+      if (kind === 'agent_thought_chunk') {
+        const content = asRecord(update.content);
+        if (typeof content.text === 'string' && content.text) {
+          turn.emitter.pushReasoningDelta(content.text);
+        }
+      } else if (kind === 'agent_message_chunk') {
+        const content = asRecord(update.content);
+        if (typeof content.text === 'string' && content.text) {
+          const filtered = turn.stopFilter.push(content.text);
+          if (filtered.emit) turn.emitter.pushTextDelta(filtered.emit);
+          if (filtered.hitStop) {
+            turn.onStopHit();
+          }
+        }
+      }
+    }
+  }
+
+  markBridgeClientDisconnected(callId: string): void {
+    if (this.closing) return;
+    const err = new Error(`MCP bridge client disconnected while awaiting tool result (${callId})`);
+    if (this.activeTurn) {
+      this.activeTurn.onBridgeDisconnect(callId);
+    } else if (this.awaitingToolResults) {
+      this.suspendedFailure ??= err;
+    }
+  }
+
+  markProcessError(err: Error): void {
+    this.alive = false;
+    if (this.closing) return;
+    this.exitError = err;
+    if (!this.activeTurn && this.awaitingToolResults) {
+      this.suspendedFailure ??= err;
+    }
+    for (const waiter of this.exitWaiters) {
+      waiter(err);
+    }
+    this.exitWaiters.clear();
+    this.activeTurn?.onProcessExit(err);
+  }
+
+  markProcessExit(code: number | null, signal: NodeJS.Signals | null): void {
+    this.alive = false;
+    if (this.closing) return;
+    const tail = this.stderrTail.summary();
+    const err = new Error(
+      `agy acp 进程意外退出 (code=${code ?? 'null'}, signal=${signal ?? 'null'})${tail ? `\n${tail}` : ''}`,
+    );
+    this.exitError = err;
+    if (!this.activeTurn && this.awaitingToolResults) {
+      this.suspendedFailure ??= err;
+    }
+    for (const waiter of this.exitWaiters) {
+      waiter(err);
+    }
+    this.exitWaiters.clear();
+    this.activeTurn?.onProcessExit(err);
+  }
+
+  sendCancel(): void {
+    if (!this.closing) {
+      this.rpc.notify('session/cancel', { sessionId: this.remoteSessionId });
+    }
+  }
+
+  abortInFlight(reason: string): void {
+    this.bridge?.cancelActiveBatch(reason);
+    this.bridge?.rejectAllPendingCalls(reason);
+    this.sendCancel();
+  }
+
+  startPrompt(prompt: string | readonly AgyAcpPromptBlock[], timeoutMs: number): InFlightAgyPrompt {
+    this.suspendedFailure = undefined;
+    this.awaitingToolResults = false;
+    this.awaitingToolCallIds = [];
+
+    const rpcTimeoutMs = Math.min(
+      MAX_SET_TIMEOUT_MS,
+      Math.max(timeoutMs, MIN_LONG_LIVED_PROMPT_RPC_TIMEOUT_MS),
+    );
+    const promptBlocks: readonly AgyAcpPromptBlock[] =
+      typeof prompt === 'string' ? [{ type: 'text', text: prompt }] : prompt;
+    const rawPromise = this.rpc.request(
+      'session/prompt',
+      {
+        sessionId: this.remoteSessionId,
+        prompt: promptBlocks,
+      },
+      rpcTimeoutMs,
+    );
+
+    const inFlight: InFlightAgyPrompt = {
+      promise: rawPromise,
+      settled: false,
+    };
+    this.inFlightPrompt = inFlight;
+
+    rawPromise.then(
+      (res) => {
+        inFlight.settled = true;
+        inFlight.result = asRecord(res);
+        if (this.inFlightPrompt !== inFlight) return;
+        if (this.activeTurn) {
+          this.activeTurn.onPromptResolved(inFlight.result);
+        } else if (this.awaitingToolResults && !this.closing) {
+          this.suspendedFailure ??= new Error(
+            'Antigravity session/prompt completed unexpectedly while awaiting tool results',
+          );
+        }
+      },
+      (err) => {
+        const error = err instanceof Error ? err : new Error(String(err));
+        inFlight.settled = true;
+        inFlight.error = error;
+        if (this.inFlightPrompt !== inFlight) return;
+        if (this.activeTurn) {
+          this.activeTurn.onPromptRejected(error);
+        } else if (this.awaitingToolResults && !this.closing) {
+          this.suspendedFailure ??= error;
+        }
+      },
+    );
+
+    return inFlight;
+  }
+
+  async hotSwitchModelAndEffort(
+    desiredModel?: string,
+    desiredEffort?: string,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    if (!this.isAlive() || signal?.aborted) {
+      return false;
+    }
+
+    const normalized = resolveAgyTargetSelection(
+      this.latestSessionRes,
+      desiredModel,
+      desiredEffort,
+      this.currentModel,
+    );
+
+    if (normalized.mode === 'legacy') {
+      const targetModel = normalized.targetModel;
+      const modelChanged = targetModel !== undefined && targetModel !== this.currentModel;
+      const thoughtConfig = normalized.thoughtConfig;
+      const effortChanged =
+        normalized.effectiveEffort !== undefined && normalized.effectiveEffort !== this.currentEffort;
+      if (!modelChanged && !effortChanged) {
+        return true;
+      }
+      if (modelChanged || !thoughtConfig) {
+        return false;
+      }
+      // Fall through to hot-switch thought_level via session/set_config_option while keeping legacy model.
+    }
+
+    const modelConfig = normalized.mode === 'config' ? normalized.modelConfig : undefined;
+    const thoughtConfig = normalized.thoughtConfig;
+    const resolvedBaseModel = normalized.mode === 'config' ? normalized.resolvedBaseModel : undefined;
+    const effectiveEffort = normalized.effectiveEffort;
+    const modelChanged = resolvedBaseModel !== undefined && resolvedBaseModel !== this.currentModel;
+    const effortChanged = effectiveEffort !== undefined && effectiveEffort !== this.currentEffort;
+
+    if (!modelChanged && !effortChanged) {
+      return true;
+    }
+
+    if (!modelConfig && !thoughtConfig) {
+      return false;
+    }
+
+    const raceWithExit = async <T>(promise: Promise<T>): Promise<T> => {
+      if (!this.isAlive()) {
+        throw this.exitError ?? new Error('agy acp 会话已退出');
+      }
+      let onExit: ((err: Error) => void) | undefined;
+      const exitP = new Promise<never>((_resolve, reject) => {
+        onExit = (err) => reject(err);
+        this.exitWaiters.add(onExit);
+      });
+      exitP.catch(() => {});
+
+      let onAbort: (() => void) | undefined;
+      const abortP = signal
+        ? new Promise<never>((_resolve, reject) => {
+            if (signal.aborted) {
+              reject(new Error('Aborted'));
+              return;
+            }
+            onAbort = () => reject(new Error('Aborted'));
+            signal.addEventListener('abort', onAbort, { once: true });
+          })
+        : new Promise<never>(() => {});
+      abortP.catch(() => {});
+
+      try {
+        return await Promise.race([promise, exitP, abortP]);
+      } finally {
+        if (onExit) this.exitWaiters.delete(onExit);
+        if (onAbort && signal) signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    try {
+      let latestConfigOptions = this.latestSessionRes.configOptions;
+
+      if (modelChanged) {
+        if (!modelConfig) {
+          return false;
+        }
+        if (modelConfig.options.length > 0 && !modelConfig.options.some((o) => o.value === resolvedBaseModel)) {
+          return false;
+        }
+        const modelRes = await raceWithExit(
+          this.rpc.request(
+            'session/set_config_option',
+            { sessionId: this.remoteSessionId, configId: modelConfig.id, value: resolvedBaseModel },
+            10_000,
+          ),
+        );
+        if (Array.isArray(asRecord(modelRes).configOptions)) {
+          latestConfigOptions = asRecord(modelRes).configOptions;
+          this.latestSessionRes = { ...this.latestSessionRes, configOptions: latestConfigOptions };
+        }
+        this.currentModel = resolvedBaseModel;
+
+        const latestThought = findAcpThoughtConfigOption(latestConfigOptions);
+        if (effectiveEffort) {
+          if (!latestThought) {
+            return false;
+          }
+          if (latestThought.options.length > 0 && !latestThought.options.some((o) => o.value === effectiveEffort)) {
+            return false;
+          }
+          const effortRes = await raceWithExit(
+            this.rpc.request(
+              'session/set_config_option',
+              { sessionId: this.remoteSessionId, configId: latestThought.id, value: effectiveEffort },
+              10_000,
+            ),
+          );
+          if (Array.isArray(asRecord(effortRes).configOptions)) {
+            latestConfigOptions = asRecord(effortRes).configOptions;
+            this.latestSessionRes = { ...this.latestSessionRes, configOptions: latestConfigOptions };
+          }
+          this.currentEffort = effectiveEffort;
+        } else {
+          this.currentEffort = latestThought?.currentValue;
+        }
+        return true;
+      }
+
+      if (effortChanged && effectiveEffort) {
+        const latestThought = findAcpThoughtConfigOption(latestConfigOptions);
+        if (!latestThought) {
+          return false;
+        }
+        if (latestThought.options.length > 0 && !latestThought.options.some((o) => o.value === effectiveEffort)) {
+          return false;
+        }
+        const effortRes = await raceWithExit(
+          this.rpc.request(
+            'session/set_config_option',
+            { sessionId: this.remoteSessionId, configId: latestThought.id, value: effectiveEffort },
+            10_000,
+          ),
+        );
+        if (Array.isArray(asRecord(effortRes).configOptions)) {
+          latestConfigOptions = asRecord(effortRes).configOptions;
+          this.latestSessionRes = { ...this.latestSessionRes, configOptions: latestConfigOptions };
+        }
+        this.currentEffort = effectiveEffort;
+      }
+
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  dispose(): Promise<void> {
+    if (!this.disposePromise) {
+      this.disposePromise = this.disposeInternal();
+    }
+    return this.disposePromise;
+  }
+
+  private async disposeInternal(): Promise<void> {
+    const hadInFlightPrompt = Boolean(this.inFlightPrompt && !this.inFlightPrompt.settled);
+    this.closing = true;
+    this.alive = false;
+    this.clearSuspendedAbortSignal();
+    this.awaitingToolResults = false;
+    this.awaitingToolCallIds = [];
+    this.activeTurn = undefined;
+    this.inFlightPrompt = undefined;
+    this.exitWaiters.clear();
+    this.bridge?.cancelActiveBatch('Antigravity session disposed');
+    this.bridge?.rejectAllPendingCalls('Antigravity session disposed');
+    if (hadInFlightPrompt) {
+      this.rpc.notify('session/cancel', { sessionId: this.remoteSessionId });
+    }
+    this.rpc.close();
+    await terminateChildProcess(this.child);
+    await this.bridge?.stop();
+    await rm(this.tempDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function createAgyPersistentSession(params: {
+  readonly providerId: string;
+  readonly sessionId: string;
+  readonly sessionSignature: string;
+  readonly command: string;
+  readonly envOverride: Record<string, string>;
+  readonly model?: string;
+  readonly reasoningEffort?: string;
+  readonly tools?: readonly ToolSchema[];
+  readonly timeoutMs: number;
+  readonly signal?: AbortSignal;
+}): Promise<AgyPersistentSession> {
+  const hasTools = Array.isArray(params.tools) && params.tools.length > 0;
+  const stderrTail = new TailRingBuffer(40);
+
+  let tempDir: string | undefined;
+  let child: ChildProcess | undefined;
+  let rpc: LineRpcChannel | undefined;
+  let session: AgyPersistentSession | undefined;
+  let initClosing = false;
+
+  const bridge = hasTools
+    ? new BridgeToolServer(params.tools!, {
+        mode: 'deferred',
+        onClientDisconnect: (callId) => {
+          session?.markBridgeClientDisconnected(callId);
+        },
+      })
+    : undefined;
+
+  const initTimeoutMs = Math.max(1_000, Math.min(15_000, params.timeoutMs));
+
+  const createAbortErr = () => {
+    const err = new Error('Request aborted while initializing Antigravity session');
+    err.name = 'AbortError';
+    return err;
+  };
+
+  let abortListener: (() => void) | undefined;
+  const abortPromise = params.signal
+    ? new Promise<never>((_resolve, reject) => {
+        if (params.signal!.aborted) {
+          reject(createAbortErr());
+          return;
+        }
+        abortListener = () => reject(createAbortErr());
+        params.signal!.addEventListener('abort', abortListener, { once: true });
+      })
+    : new Promise<never>(() => {});
+  abortPromise.catch(() => {});
+
+  try {
+    if (params.signal?.aborted) {
+      throw createAbortErr();
+    }
+
+    tempDir = await mkdtemp(join(tmpdir(), 'dsh-nexus-agy-'));
+    const hookConfigPath = await createStrictBridgeHook(tempDir, bridge !== undefined);
+
+    if (bridge) {
+      await bridge.start();
+      if (params.signal?.aborted) {
+        throw createAbortErr();
+      }
+    }
+
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      ...params.envOverride,
+      AGY_HOOKS_FILE: hookConfigPath,
+      DSH_NEXUS_HOOKS_CONFIG: hookConfigPath,
+    };
+
+    child = spawnCli(params.command, ['acp'], { cwd: tempDir, env }).child;
+    if (!child.stdin || !child.stdout) {
+      throw new Error('agy acp 未提供标准输入输出流。');
+    }
+
+    child.stdin.on('error', () => {});
+    child.stderr?.on('data', (chunk) => stderrTail.pushChunk(chunk));
+
+    const earlyExit = new Promise<never>((_resolve, reject) => {
+      child!.once('error', (err) => {
+        if (session) {
+          session.markProcessError(err);
+        } else if (!initClosing) {
+          reject(err);
+        }
+      });
+      child!.once('exit', (code, signal) => {
+        if (session) {
+          session.markProcessExit(code, signal);
+        } else if (!initClosing) {
+          const tail = stderrTail.summary();
+          reject(
+            new Error(
+              `agy acp 进程意外退出 (code=${code ?? 'null'}, signal=${signal ?? 'null'})${tail ? `\n${tail}` : ''}`,
+            ),
+          );
+        }
+      });
+    });
+    earlyExit.catch(() => {});
+
+    rpc = new LineRpcChannel(
+      child.stdout,
+      child.stdin,
+      (msg) => {
+        if (session) {
+          session.handleIncomingMessage(msg);
+          return;
+        }
+        if (msg.method && msg.id !== undefined) {
+          handleAgyServerRequest(rpc, bridge, msg.id, msg.method, asRecord(msg.params));
+        }
+      },
+      () => {},
+    );
+
+    await Promise.race([
+      rpc.request(
+        'initialize',
+        {
+          protocolVersion: 1,
+          clientCapabilities: {},
+          clientInfo: { name: 'dsh-nexus', title: 'DSH Nexus Providers', version: '0.1.1' },
+        },
+        initTimeoutMs,
+      ),
+      earlyExit,
+      abortPromise,
+    ]);
+
+    const mcpServers = bridge
+      ? [
+          {
+            name: 'dsh_bridge',
+            type: 'http',
+            url: bridge.url,
+            headers: [{ name: 'Authorization', value: `Bearer ${bridge.token}` }],
+          },
+        ]
+      : [];
+
+    const sessionRes = await Promise.race([
+      rpc.request(
+        'session/new',
+        {
+          cwd: tempDir,
+          mcpServers,
+          ...(params.model ? { model: params.model } : {}),
+        },
+        initTimeoutMs,
+      ),
+      earlyExit,
+      abortPromise,
+    ]);
+
+    const acpSessionId = typeof sessionRes.sessionId === 'string' ? sessionRes.sessionId : undefined;
+    if (!acpSessionId) {
+      throw new Error('agy acp 未返回 sessionId。');
+    }
+
+    const applied = await Promise.race([
+      applyAgyModelAndEffort(rpc, sessionRes, acpSessionId, params.model, params.reasoningEffort),
+      earlyExit,
+      abortPromise,
+    ]);
+
+    session = new AgyPersistentSession({
+      providerId: params.providerId,
+      sessionId: params.sessionId,
+      remoteSessionId: acpSessionId,
+      sessionSignature: params.sessionSignature,
+      child,
+      rpc,
+      tempDir,
+      bridge,
+      stderrTail,
+      latestSessionRes: applied.sessionRes,
+      currentModel: applied.model,
+      currentEffort: applied.effort,
+    });
+
+    return session;
+  } catch (err) {
+    initClosing = true;
+    rpc?.close();
+    await terminateChildProcess(child);
+    await bridge?.stop();
+    if (tempDir) {
+      await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+    }
+    throw err;
+  } finally {
+    if (abortListener && params.signal) {
+      params.signal.removeEventListener('abort', abortListener);
+    }
+  }
+}
+
+function buildAgyPromptBlocks(
+  built: BuiltMultimodalTurnInput,
+  systemPrompt?: string,
+): AgyAcpPromptBlock[] {
+  if (!built.hasImages) {
+    const text = systemPrompt
+      ? `[System Instructions]\n${systemPrompt}\n\n[Conversation]\n${built.fallbackText}`
+      : built.fallbackText;
+    return [{ type: 'text', text }];
+  }
+
+  const blocks: AgyAcpPromptBlock[] = [];
+  if (systemPrompt) {
+    blocks.push({
+      type: 'text',
+      text: `[System Instructions]\n${systemPrompt}\n\n[Conversation]`,
+    });
+  }
+  for (const part of built.parts) {
+    if (part.type === 'text') {
+      blocks.push({ type: 'text', text: part.text });
+    } else {
+      blocks.push({
+        type: 'image',
+        data: part.image.base64,
+        mimeType: part.image.mediaType,
+      });
+    }
+  }
+  return blocks;
+}
+
+async function runTurnOnPersistentSession(
+  ctx: {
+    readonly session: AgyPersistentSession;
+    readonly mode: 'cold' | 'continue' | 'tool-resume';
+    readonly deltaMessages: readonly RequestMessage[];
+    readonly toolMessages: readonly RequestMessage[];
+    readonly trailingMessages: readonly RequestMessage[];
+    readonly systemPrompt: string;
+  },
+  options: GenerateOptions,
+  timeoutMs: number,
+  emitter: StreamChunkChannel,
+  turnContext?: DriverTurnContext,
+): Promise<SessionTurnOutcome> {
+  const { session, mode, deltaMessages, toolMessages, trailingMessages, systemPrompt } = ctx;
+  session.clearSuspendedAbortSignal();
+  if (options.signal?.aborted) {
+    emitter.finishAborted('Request aborted before starting Antigravity turn');
+    return { keepSession: false };
+  }
+
+  let resolvedToolPayloads: Array<{ callId: string; payload: McpToolCallResultPayload }> | undefined;
+  if (mode === 'tool-resume') {
+    const parsedTools = toolMessages.map((msg) => parseToolResultMessage(msg));
+    const check = session.validateToolResume(parsedTools);
+    if (!check.ok) {
+      emitter.finishError('TRANSPORT', check.reason);
+      return { keepSession: false };
+    }
+
+    resolvedToolPayloads = [];
+    try {
+      const trailingParts: MultimodalPart[] =
+        trailingMessages.length > 0
+          ? await buildTrailingHostContextParts(trailingMessages, {
+              attachments: turnContext?.attachments,
+              signal: options.signal,
+            })
+          : [];
+      for (let i = 0; i < parsedTools.length; i += 1) {
+        const parsed = parsedTools[i];
+        const images =
+          parsed.images.length > 0
+            ? await resolveImageSlots(parsed.images, {
+                attachments: turnContext?.attachments,
+                signal: options.signal,
+              })
+            : [];
+        const isLast = i === parsedTools.length - 1;
+        resolvedToolPayloads.push({
+          callId: parsed.callId.trim(),
+          payload: toMcpToolResultPayload(parsed, images, isLast ? trailingParts : []),
+        });
+      }
+    } catch (err) {
+      if (options.signal?.aborted) {
+        session.abortInFlight('Request aborted before resuming Antigravity tool call');
+        emitter.finishAborted('Request aborted before resuming Antigravity tool call');
+        return { keepSession: false };
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      emitter.finishError('TRANSPORT', msg);
+      return { keepSession: false };
+    }
+
+    if (options.signal?.aborted) {
+      session.abortInFlight('Request aborted before resuming Antigravity tool call');
+      emitter.finishAborted('Request aborted before resuming Antigravity tool call');
+      return { keepSession: false };
+    }
+
+    const recheck = session.validateToolResume(parsedTools);
+    if (!recheck.ok) {
+      emitter.finishError('TRANSPORT', recheck.reason);
+      return { keepSession: false };
+    }
+  } else if (!session.isProcessAlive() || session.hasActiveInFlightPrompt()) {
+    emitter.finishError('TRANSPORT', 'Antigravity persistent session is not idle for a new prompt');
+    return { keepSession: false };
+  }
+
+  const stopFilter = createStopSequenceFilter(options.stop);
+  const abortController = new AbortController();
+
+  let timedOut = false;
+  let aborted = false;
+  let hitStopSequence = false;
+  let suspendedCalls: readonly CapturedToolCall[] | undefined;
+  let turnFailed = false;
+  let promptStopReason: string | undefined;
+  let turnSettled = false;
+
+  let resolveStopHit!: () => void;
+  const stopHitRace = new Promise<void>((resolve) => {
+    resolveStopHit = resolve;
+  });
+
+  let resolvePromptDone!: (res: Record<string, unknown>) => void;
+  let rejectPromptDone!: (err: Error) => void;
+  const promptResultPromise = new Promise<Record<string, unknown>>((resolve, reject) => {
+    resolvePromptDone = resolve;
+    rejectPromptDone = reject;
+  });
+  promptResultPromise.catch(() => {});
+
+  let rejectExitRace!: (err: Error) => void;
+  const exitRace = new Promise<never>((_resolve, reject) => {
+    rejectExitRace = reject;
+  });
+  exitRace.catch(() => {});
+
+  const onAbort = () => {
+    if (turnSettled) return;
+    turnSettled = true;
+    aborted = true;
+    session.abortInFlight('Request aborted by caller');
+    abortController.abort();
+    emitter.finishAborted('Request aborted by caller');
+  };
+
+  const timeoutTimer = setTimeout(() => {
+    if (turnSettled) return;
+    turnSettled = true;
+    timedOut = true;
+    session.abortInFlight(`Antigravity request timed out after ${timeoutMs}ms`);
+    abortController.abort();
+    emitter.finishError('TIMEOUT', `Antigravity request timed out after ${timeoutMs}ms`);
+  }, timeoutMs);
+  timeoutTimer.unref?.();
+
+  options.signal?.addEventListener('abort', onAbort, { once: true });
+
+  const activeTurn: ActiveAgyTurn = {
+    emitter,
+    stopFilter,
+    onStopHit: () => {
+      if (turnSettled) return;
+      turnSettled = true;
+      hitStopSequence = true;
+      session.abortInFlight('Stop sequence matched');
+      emitter.finishStop();
+      resolveStopHit();
+    },
+    onPromptResolved: (result) => {
+      if (!turnSettled) {
+        resolvePromptDone(result);
+      }
+    },
+    onPromptRejected: (err) => {
+      if (!turnSettled) {
+        rejectPromptDone(err);
+      }
+    },
+    onProcessExit: (err) => {
+      if (!turnSettled) {
+        rejectExitRace(err);
+      }
+    },
+    onBridgeDisconnect: (callId) => {
+      if (!turnSettled) {
+        rejectExitRace(new Error(`MCP bridge client disconnected while awaiting tool result (${callId})`));
+      }
+    },
+  };
+
+  session.setActiveTurn(activeTurn);
+
+  try {
+    const abortRace = new Promise<void>((resolveAbort) => {
+      if (abortController.signal.aborted) {
+        resolveAbort();
+        return;
+      }
+      abortController.signal.addEventListener('abort', () => resolveAbort(), { once: true });
+    });
+
+    const batchPromise = session.bridge ? session.bridge.beginBatch() : undefined;
+
+    if (mode === 'tool-resume') {
+      session.resumeFromToolWait();
+      for (const item of resolvedToolPayloads!) {
+        const delivered = session.bridge!.resolveToolCall(item.callId, item.payload);
+        if (!delivered) {
+          turnSettled = true;
+          session.bridge!.cancelActiveBatch(`Failed to resolve suspended MCP tool call (${item.callId})`);
+          emitter.finishError(
+            'TRANSPORT',
+            `Suspended MCP tool call "${item.callId}" disconnected before result delivery`,
+          );
+          return { keepSession: false };
+        }
+      }
+      const inFlight = session.getInFlightPrompt();
+      if (inFlight?.settled) {
+        if (inFlight.error) {
+          rejectPromptDone(inFlight.error);
+        } else {
+          resolvePromptDone(inFlight.result ?? {});
+        }
+      }
+    } else {
+      const builtPrompt = await buildMultimodalTurnInput(deltaMessages, {
+        isContinuation: mode === 'continue',
+        attachments: turnContext?.attachments,
+        signal: options.signal,
+      });
+      if (turnSettled || options.signal?.aborted || emitter.hasEnded) {
+        session.bridge?.cancelActiveBatch('Antigravity turn cancelled before prompt start');
+        return { keepSession: false };
+      }
+      const promptBlocks = buildAgyPromptBlocks(
+        builtPrompt,
+        mode === 'cold' ? systemPrompt : undefined,
+      );
+
+      session.startPrompt(promptBlocks, timeoutMs);
+    }
+
+    const batchRace = batchPromise
+      ? batchPromise.then(
+          (calls) => {
+            if (turnSettled || emitter.hasEnded || calls.length === 0) {
+              return new Promise<void>(() => {});
+            }
+            turnSettled = true;
+            suspendedCalls = calls;
+            const flushed = stopFilter.flush();
+            if (flushed) emitter.pushTextDelta(flushed);
+            emitter.emitToolCalls(calls);
+            emitter.finishToolCalls();
+            session.enterAwaitingToolResults(calls.map((c) => c.id));
+            return undefined;
+          },
+          () => new Promise<void>(() => {}),
+        )
+      : new Promise<void>(() => {});
+
+    const promptDoneRace = (async () => {
+      const promptRes = await promptResultPromise;
+      if (turnSettled) return;
+      turnSettled = true;
+      session.bridge?.cancelActiveBatch('Antigravity prompt completed');
+      session.clearInFlightPrompt();
+
+      const usage = extractAgyUsage(asRecord(promptRes));
+      if (usage) {
+        emitter.setUsage(usage);
+      }
+      if (emitter.hasEnded) return;
+      const stopReason =
+        typeof asRecord(promptRes).stopReason === 'string'
+          ? (asRecord(promptRes).stopReason as string)
+          : 'end_turn';
+      promptStopReason = stopReason;
+      if (stopReason === 'cancelled' || options.signal?.aborted) {
+        aborted = true;
+        emitter.finishAborted('Antigravity turn cancelled');
+        return;
+      }
+      const flushed = stopFilter.flush();
+      if (flushed) emitter.pushTextDelta(flushed);
+      emitter.finishStop();
+    })();
+    promptDoneRace.catch(() => {});
+
+    await Promise.race([
+      promptDoneRace,
+      batchRace,
+      stopHitRace,
+      abortRace,
+      exitRace,
+    ]);
+  } catch (err) {
+    turnSettled = true;
+    turnFailed = true;
+    session.bridge?.cancelActiveBatch('Antigravity turn failed');
+    if (!emitter.hasEnded && !timedOut) {
+      if (options.signal?.aborted) {
+        aborted = true;
+        emitter.finishAborted('Antigravity request aborted');
+      } else {
+        const msg = err instanceof Error ? err.message : String(err);
+        const tail = session.stderrSummary;
+        const combined = tail && !msg.includes(tail) ? `${msg}\n${tail}` : msg;
+        const classified = classifyCliFailureCode(combined);
+        emitter.finishError(classified.code, classified.message);
+      }
+    }
+  } finally {
+    clearTimeout(timeoutTimer);
+    options.signal?.removeEventListener('abort', onAbort);
+    session.clearActiveTurn(activeTurn);
+  }
+
+  const summary = emitter.getEmittedSummary();
+
+  if (
+    suspendedCalls
+    && suspendedCalls.length > 0
+    && !turnFailed
+    && !aborted
+    && !timedOut
+    && !hitStopSequence
+    && !options.signal?.aborted
+    && summary.finishKind === 'tool-calls'
+    && session.isProcessAlive()
+    && session.hasActiveInFlightPrompt()
+    && !session.getSuspendedFailure()
+  ) {
+    session.attachSuspendedAbortSignal(options.signal);
+    return {
+      keepSession: true,
+      awaitingToolCallIds: suspendedCalls.map((c) => c.id),
+      assistantOutput: {
+        text: summary.text,
+        toolCallIds: summary.toolCallIds,
+        toolCalls: summary.toolCalls,
+      },
+    };
+  }
+
+  const isCleanEndTurn =
+    !turnFailed
+    && !aborted
+    && !timedOut
+    && !hitStopSequence
+    && !suspendedCalls
+    && !options.signal?.aborted
+    && promptStopReason === 'end_turn'
+    && summary.finishKind === 'stop'
+    && summary.toolCallIds.length === 0
+    && !(session.bridge?.hasPendingCalls())
+    && session.isProcessAlive()
+    && !session.getSuspendedFailure();
+
+  if (isCleanEndTurn) {
+    return {
+      keepSession: true,
+      awaitingToolCallIds: [],
+      assistantOutput: {
+        text: summary.text,
+        toolCallIds: summary.toolCallIds,
+        toolCalls: summary.toolCalls,
+      },
+    };
+  }
+
+  if (summary.finishKind === 'tool-calls' && summary.toolCallIds.length > 0) {
+    return {
+      keepSession: false,
+      failedToolBatch: {
+        callIds: summary.toolCallIds,
+        reason:
+          session.getSuspendedFailure()?.message
+          ?? 'Antigravity session/prompt ended before tool results could be resumed',
+      },
+    };
+  }
+
+  return { keepSession: false };
+}
+
 export async function runAgyStreamTurn(
   options: GenerateOptions,
   binPath: string | undefined,
   envJson: string | undefined,
   timeoutMs: number,
   emitter: StreamChunkChannel,
+  turnContext?: DriverTurnContext,
 ): Promise<void> {
   if (options.signal?.aborted) {
     emitter.finishAborted('Request aborted before starting Antigravity turn');
@@ -237,8 +1543,100 @@ export async function runAgyStreamTurn(
     return;
   }
 
-  const serialized = serializeGenerateOptions(options);
-  const bridge = serialized.hasTools ? new BridgeToolServer(options.tools!) : undefined;
+  const sessionManager = turnContext?.sessionManager;
+  if (!sessionManager) {
+    await runAgyEphemeralTurn(options, binPath, envCheck.env, timeoutMs, emitter, turnContext);
+    return;
+  }
+
+  const command = resolveAgyCommand(binPath);
+  const { systemPrompt } = extractSystemAndMessages(options, {
+    toolDirectiveMode: 'native',
+  });
+  const sessionSignature = computeStableHash({
+    driver: 'agy-acp-v1',
+    binPath: command,
+    env: envCheck.env,
+    systemPromptHash: computeStableHash(systemPrompt),
+    toolsFingerprint: computeToolsFingerprint(options.tools),
+  });
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let needsRebuildRetry = false;
+
+    try {
+      await sessionManager.runWithSession<AgyPersistentSession>({
+        kind: 'agy',
+        options,
+        sessionSignature,
+        toolDirectiveMode: 'native',
+        createSession: () =>
+          createAgyPersistentSession({
+            providerId: options.provider,
+            sessionId: options.sessionId!.trim(),
+            sessionSignature,
+            command,
+            envOverride: envCheck.env,
+            model: options.model,
+            reasoningEffort: options.reasoningEffort,
+            tools: options.tools,
+            timeoutMs,
+            signal: options.signal,
+          }),
+        runTurn: async (ctx) => {
+          if (ctx.mode === 'continue') {
+            const switched = await ctx.session.hotSwitchModelAndEffort(
+              options.model,
+              options.reasoningEffort,
+              options.signal,
+            );
+            if (!switched && attempt === 0 && !options.signal?.aborted && !emitter.hasEnded) {
+              needsRebuildRetry = true;
+              return { keepSession: false };
+            }
+          }
+          return runTurnOnPersistentSession(ctx, options, timeoutMs, emitter, turnContext);
+        },
+        runEphemeral: () => runAgyEphemeralTurn(options, binPath, envCheck.env, timeoutMs, emitter, turnContext),
+      });
+    } catch (err) {
+      if (!emitter.hasEnded) {
+        if (isLlmFailureError(err)) {
+          emitter.finishError(err.failure.code, err.failure.message);
+        } else if (options.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+          emitter.finishAborted('Antigravity request aborted');
+        } else {
+          const msg = err instanceof Error ? err.message : String(err);
+          const classified = classifyCliFailureCode(msg);
+          emitter.finishError(classified.code, classified.message);
+        }
+      }
+      return;
+    }
+
+    if (!needsRebuildRetry || emitter.hasEnded) {
+      return;
+    }
+  }
+}
+
+async function runAgyEphemeralTurn(
+  options: GenerateOptions,
+  binPath: string | undefined,
+  envOverride: Record<string, string>,
+  timeoutMs: number,
+  emitter: StreamChunkChannel,
+  turnContext?: DriverTurnContext,
+): Promise<void> {
+  if (options.signal?.aborted) {
+    emitter.finishAborted('Request aborted before starting Antigravity turn');
+    return;
+  }
+
+  const { systemPrompt, nonSystemMessages, hasTools } = extractSystemAndMessages(options, {
+    includeToolBridgeDirective: true,
+  });
+  const bridge = hasTools ? new BridgeToolServer(options.tools!) : undefined;
   const command = resolveAgyCommand(binPath);
   const stopFilter = createStopSequenceFilter(options.stop);
 
@@ -251,6 +1649,11 @@ export async function runAgyStreamTurn(
 
   const stderrTail = new TailRingBuffer(40);
   const abortController = new AbortController();
+
+  let resolveStopHit!: () => void;
+  const stopHitRace = new Promise<void>((resolve) => {
+    resolveStopHit = resolve;
+  });
 
   const sendCancel = () => {
     if (rpc && acpSessionId) {
@@ -288,7 +1691,7 @@ export async function runAgyStreamTurn(
 
     const env: NodeJS.ProcessEnv = {
       ...process.env,
-      ...envCheck.env,
+      ...envOverride,
       AGY_HOOKS_FILE: hookConfigPath,
       DSH_NEXUS_HOOKS_CONFIG: hookConfigPath,
     };
@@ -318,45 +1721,12 @@ export async function runAgyStreamTurn(
     });
     exitPromise.catch(() => {});
 
-    const handleServerRequest = (id: string | number, method: string, params: Record<string, unknown>) => {
-      if (method === 'session/request_permission') {
-        const toolCall = asRecord(params.toolCall);
-        const optionsRaw = Array.isArray(params.options) ? params.options : [];
-        const allowOpts = optionsRaw.filter((o) => {
-          const k = asRecord(o).kind;
-          return k === 'allow_once' || k === 'allow_always';
-        });
-        const rejectOpt = optionsRaw.find((o) => {
-          const k = asRecord(o).kind;
-          return k === 'reject_once' || k === 'reject_always';
-        });
-
-        const isBridgeCall = Boolean(bridge && isBridgePermissionCall(toolCall, bridge));
-        if (isBridgeCall) {
-          const preferred = allowOpts.find((o) => asRecord(o).kind === 'allow_always') ?? allowOpts[0];
-          const optionId = getAcpOptionId(preferred);
-          rpc?.replyResult(id, {
-            outcome: optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' },
-          });
-          return;
-        }
-
-        const rejectId = getAcpOptionId(rejectOpt);
-        rpc?.replyResult(id, {
-          outcome: rejectId ? { outcome: 'selected', optionId: rejectId } : { outcome: 'cancelled' },
-        });
-        return;
-      }
-
-      rpc?.replyError(id, -32601, `Unsupported ACP server request: ${method}`);
-    };
-
     const handleMessage = (msg: JsonRpcMessage) => {
       if (!msg.method) return;
       const params = asRecord(msg.params);
 
       if (msg.id !== undefined) {
-        handleServerRequest(msg.id, msg.method, params);
+        handleAgyServerRequest(rpc, bridge, msg.id, msg.method, params);
         return;
       }
 
@@ -376,6 +1746,7 @@ export async function runAgyStreamTurn(
             if (filtered.hitStop) {
               sendCancel();
               emitter.finishStop();
+              resolveStopHit();
             }
           }
         }
@@ -429,9 +1800,15 @@ export async function runAgyStreamTurn(
 
     await applyAgyModelAndEffort(rpc, sessionRes, sessionId, options.model, options.reasoningEffort);
 
-    const combinedPrompt = serialized.systemPrompt
-      ? `[System Instructions]\n${serialized.systemPrompt}\n\n[Conversation]\n${serialized.userPrompt}`
-      : serialized.userPrompt;
+    const builtPrompt = await buildMultimodalTurnInput(nonSystemMessages, {
+      isContinuation: false,
+      attachments: turnContext?.attachments,
+      signal: options.signal,
+    });
+    if (options.signal?.aborted || emitter.hasEnded) {
+      return;
+    }
+    const promptBlocks = buildAgyPromptBlocks(builtPrompt, systemPrompt);
 
     const abortRace = new Promise<void>((resolveAbort) => {
       if (abortController.signal.aborted) {
@@ -455,22 +1832,18 @@ export async function runAgyStreamTurn(
       'session/prompt',
       {
         sessionId,
-        prompt: [{ type: 'text', text: combinedPrompt }],
+        prompt: promptBlocks,
       },
       timeoutMs,
     );
+    promptPromise.catch(() => {});
 
     await Promise.race([
       (async () => {
         const promptRes = await promptPromise;
-        const usageObj = asRecord(asRecord(promptRes).usage);
-        if (typeof usageObj.inputTokens === 'number' || typeof usageObj.outputTokens === 'number') {
-          emitter.setUsage({
-            inputTokens: typeof usageObj.inputTokens === 'number' ? usageObj.inputTokens : 0,
-            outputTokens: typeof usageObj.outputTokens === 'number' ? usageObj.outputTokens : 0,
-            ...(typeof usageObj.cacheReadTokens === 'number' ? { cacheReadTokens: usageObj.cacheReadTokens } : {}),
-            ...(typeof usageObj.reasoningTokens === 'number' ? { reasoningTokens: usageObj.reasoningTokens } : {}),
-          });
+        const usage = extractAgyUsage(asRecord(promptRes));
+        if (usage) {
+          emitter.setUsage(usage);
         }
         if (emitter.hasEnded) return;
         if (bridge?.hasCapturedCalls()) {
@@ -488,6 +1861,7 @@ export async function runAgyStreamTurn(
         emitter.finishStop();
       })(),
       bridgeRace,
+      stopHitRace,
       abortRace,
       exitPromise,
     ]);
@@ -516,16 +1890,37 @@ export async function runAgyStreamTurn(
   }
 }
 
+interface AppliedAgyConfigResult {
+  readonly sessionRes: Record<string, unknown>;
+  readonly model?: string;
+  readonly effort?: string;
+}
+
 async function applyAgyModelAndEffort(
   rpc: LineRpcChannel,
   sessionRes: Record<string, unknown>,
   sessionId: string,
   model?: string,
   effort?: string,
-): Promise<void> {
+): Promise<AppliedAgyConfigResult> {
   const plan = planAgyModelSelection(sessionRes, model, effort);
+  let latestSessionRes: Record<string, unknown> = { ...sessionRes };
   let latestConfigOptions = sessionRes.configOptions;
 
+  const cleanModel = model?.trim() || undefined;
+  const cleanEffort = effort?.trim() || undefined;
+  const initialModelConfig = findAcpConfigOption(latestConfigOptions, 'model');
+  let resolvedBaseModel = cleanModel;
+  let inferredEffort: string | undefined;
+  if (initialModelConfig && cleanModel && !initialModelConfig.options.some((o) => o.value === cleanModel)) {
+    const m = cleanModel.match(KNOWN_EFFORT_SUFFIX_RE);
+    if (m && initialModelConfig.options.some((o) => o.value === m[1])) {
+      resolvedBaseModel = m[1];
+      inferredEffort = m[2].toLowerCase();
+    }
+  }
+
+  let appliedModel = initialModelConfig?.currentValue ?? pickStr(asRecord(sessionRes.models).currentModelId, sessionRes.model);
   if (plan.modelConfigStep) {
     try {
       const res = await rpc.request(
@@ -533,31 +1928,70 @@ async function applyAgyModelAndEffort(
         { sessionId, configId: plan.modelConfigStep.configId, value: plan.modelConfigStep.value },
         10_000,
       );
+      appliedModel = plan.modelConfigStep.value;
       if (Array.isArray(asRecord(res).configOptions)) {
         latestConfigOptions = asRecord(res).configOptions;
+        latestSessionRes = { ...latestSessionRes, configOptions: latestConfigOptions };
       }
     } catch {
       // keep session default if set_config_option fails
     }
+  } else if (resolvedBaseModel && resolvedBaseModel === initialModelConfig?.currentValue) {
+    appliedModel = resolvedBaseModel;
   }
 
-  if (plan.effortValue) {
-    const latestThought = findAcpThoughtConfigOption(latestConfigOptions);
+  const latestThought = findAcpThoughtConfigOption(latestConfigOptions);
+  let appliedEffort = latestThought?.currentValue;
+  const desiredEffectiveEffort = cleanEffort ?? inferredEffort;
+  const shouldApplyEffort =
+    plan.effortValue
+    ?? (desiredEffectiveEffort && desiredEffectiveEffort !== latestThought?.currentValue ? desiredEffectiveEffort : undefined);
+
+  if (shouldApplyEffort) {
     const thoughtConfigId = latestThought?.id ?? plan.thoughtConfigId;
     if (thoughtConfigId) {
-      await rpc
-        .request(
+      try {
+        const res = await rpc.request(
           'session/set_config_option',
-          { sessionId, configId: thoughtConfigId, value: plan.effortValue },
+          { sessionId, configId: thoughtConfigId, value: shouldApplyEffort },
           10_000,
-        )
-        .catch(() => {});
+        );
+        appliedEffort = shouldApplyEffort;
+        if (Array.isArray(asRecord(res).configOptions)) {
+          latestConfigOptions = asRecord(res).configOptions;
+          latestSessionRes = { ...latestSessionRes, configOptions: latestConfigOptions };
+        }
+      } catch {
+        // keep session default if set_config_option fails
+      }
     }
+  } else if (desiredEffectiveEffort && desiredEffectiveEffort === latestThought?.currentValue) {
+    appliedEffort = desiredEffectiveEffort;
   }
 
   if (plan.legacySetModelId) {
-    await rpc.request('session/set_model', { sessionId, modelId: plan.legacySetModelId }, 10_000).catch(() => {});
+    try {
+      await rpc.request('session/set_model', { sessionId, modelId: plan.legacySetModelId }, 10_000);
+      appliedModel = plan.legacySetModelId;
+      const modelsObj = asRecord(latestSessionRes.models);
+      if (Object.keys(modelsObj).length > 0) {
+        latestSessionRes = {
+          ...latestSessionRes,
+          models: { ...modelsObj, currentModelId: plan.legacySetModelId },
+        };
+      } else {
+        latestSessionRes = { ...latestSessionRes, model: plan.legacySetModelId };
+      }
+    } catch {
+      // ignore legacy set_model failure
+    }
   }
+
+  return {
+    sessionRes: latestSessionRes,
+    ...(appliedModel ? { model: appliedModel } : {}),
+    ...(appliedEffort ? { effort: appliedEffort } : {}),
+  };
 }
 
 function quoteHookArg(value: string): string {
@@ -939,11 +2373,28 @@ export interface AgyModelSelectionPlan {
   legacySetModelId?: string;
 }
 
-export function planAgyModelSelection(
+type ResolvedAgyTargetSelection =
+  | {
+      readonly mode: 'config';
+      readonly modelConfig: ParsedAcpConfigOption;
+      readonly thoughtConfig: ParsedAcpConfigOption | undefined;
+      readonly resolvedBaseModel: string | undefined;
+      readonly effectiveEffort: string | undefined;
+    }
+  | {
+      readonly mode: 'legacy';
+      readonly targetModel: string | undefined;
+      readonly currentModelId: string | undefined;
+      readonly thoughtConfig: ParsedAcpConfigOption | undefined;
+      readonly effectiveEffort: string | undefined;
+    };
+
+function resolveAgyTargetSelection(
   sessionRes: Record<string, unknown>,
   desiredModel?: string,
   desiredEffort?: string,
-): AgyModelSelectionPlan {
+  currentModelFallback?: string,
+): ResolvedAgyTargetSelection {
   const cleanModel = desiredModel?.trim() || undefined;
   const cleanEffort = desiredEffort?.trim() || undefined;
   const modelConfig = findAcpConfigOption(sessionRes.configOptions, 'model');
@@ -961,7 +2412,57 @@ export function planAgyModelSelection(
       }
     }
 
-    const effectiveEffort = cleanEffort ?? inferredEffort;
+    return {
+      mode: 'config',
+      modelConfig,
+      thoughtConfig,
+      resolvedBaseModel,
+      effectiveEffort: cleanEffort ?? inferredEffort,
+    };
+  }
+
+  const modelsObj = asRecord(sessionRes.models);
+  const availableModelsRaw = Array.isArray(modelsObj.availableModels) ? modelsObj.availableModels : [];
+  const availableIds = new Set(
+    availableModelsRaw
+      .map((item) => pickStr(asRecord(item).modelId, asRecord(item).id))
+      .filter((x): x is string => Boolean(x)),
+  );
+  const currentModelId = pickStr(modelsObj.currentModelId, sessionRes.model, currentModelFallback);
+
+  let targetLegacyModel: string | undefined;
+  if (cleanModel && cleanEffort && !thoughtConfig) {
+    const combined = `${cleanModel}-${cleanEffort}`;
+    targetLegacyModel = availableIds.has(combined) ? combined : cleanModel;
+  } else if (cleanModel) {
+    targetLegacyModel = cleanModel;
+  } else if (cleanEffort && !thoughtConfig && currentModelId) {
+    const baseMatch = currentModelId.match(KNOWN_EFFORT_SUFFIX_RE);
+    const currentBase = baseMatch ? baseMatch[1] : currentModelId;
+    const combined = `${currentBase}-${cleanEffort}`;
+    if (availableIds.has(combined)) {
+      targetLegacyModel = combined;
+    }
+  }
+
+  return {
+    mode: 'legacy',
+    targetModel: targetLegacyModel,
+    currentModelId,
+    thoughtConfig,
+    effectiveEffort: thoughtConfig ? cleanEffort : undefined,
+  };
+}
+
+export function planAgyModelSelection(
+  sessionRes: Record<string, unknown>,
+  desiredModel?: string,
+  desiredEffort?: string,
+): AgyModelSelectionPlan {
+  const resolved = resolveAgyTargetSelection(sessionRes, desiredModel, desiredEffort);
+
+  if (resolved.mode === 'config') {
+    const { modelConfig, thoughtConfig, resolvedBaseModel, effectiveEffort } = resolved;
     const modelStep =
       resolvedBaseModel && resolvedBaseModel !== modelConfig.currentValue
         ? { configId: modelConfig.id, value: resolvedBaseModel }
@@ -974,31 +2475,18 @@ export function planAgyModelSelection(
     };
   }
 
-  const modelsObj = asRecord(sessionRes.models);
-  const availableModelsRaw = Array.isArray(modelsObj.availableModels) ? modelsObj.availableModels : [];
-  const availableIds = new Set(
-    availableModelsRaw.map((item) => pickStr(asRecord(item).modelId, asRecord(item).id)).filter((x): x is string => Boolean(x)),
-  );
-  const currentModelId = pickStr(modelsObj.currentModelId);
+  const legacySetModelId =
+    resolved.targetModel
+    && resolved.targetModel !== resolved.currentModelId
+    && resolved.targetModel !== sessionRes.model
+      ? resolved.targetModel
+      : undefined;
 
-  let targetLegacyModel: string | undefined;
-  if (cleanModel && cleanEffort) {
-    const combined = `${cleanModel}-${cleanEffort}`;
-    targetLegacyModel = availableIds.has(combined) ? combined : cleanModel;
-  } else if (cleanModel) {
-    targetLegacyModel = cleanModel;
-  } else if (cleanEffort && currentModelId) {
-    const baseMatch = currentModelId.match(KNOWN_EFFORT_SUFFIX_RE);
-    const currentBase = baseMatch ? baseMatch[1] : currentModelId;
-    const combined = `${currentBase}-${cleanEffort}`;
-    if (availableIds.has(combined)) {
-      targetLegacyModel = combined;
-    }
-  }
-
-  if (targetLegacyModel && targetLegacyModel !== currentModelId && targetLegacyModel !== sessionRes.model) {
-    return { legacySetModelId: targetLegacyModel };
-  }
-
-  return {};
+  return {
+    ...(resolved.thoughtConfig ? { thoughtConfigId: resolved.thoughtConfig.id } : {}),
+    ...(resolved.effectiveEffort && resolved.effectiveEffort !== resolved.thoughtConfig?.currentValue
+      ? { effortValue: resolved.effectiveEffort }
+      : {}),
+    ...(legacySetModelId ? { legacySetModelId } : {}),
+  };
 }

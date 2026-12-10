@@ -65,6 +65,7 @@ export interface ImageBlock {
   type: 'image';
   attachment?: {
     id?: string;
+    attachmentId?: string;
     path?: string;
     filePath?: string;
     filename?: string;
@@ -72,8 +73,41 @@ export interface ImageBlock {
     mediaType?: string;
     mimeType?: string;
     bytes?: number;
+    width?: number;
+    height?: number;
   };
   offloaded?: true;
+}
+
+export interface ImageRequestTargetLike {
+  readonly width: number;
+  readonly height: number;
+  readonly maxBytes?: number;
+  readonly maxImageBytes?: number;
+  readonly imageTargetBytes?: number;
+}
+
+export interface RequestImageAttachmentLike {
+  readonly data: Uint8Array;
+  readonly mediaType?: string;
+  readonly bytes?: number;
+  readonly width?: number;
+  readonly height?: number;
+  readonly ref?: {
+    readonly mediaType?: string;
+  };
+}
+
+export interface AttachmentStoreLike {
+  readImageRequest?(
+    ref: NonNullable<ImageBlock['attachment']>,
+    target: ImageRequestTargetLike,
+    signal?: AbortSignal,
+  ): Promise<RequestImageAttachmentLike>;
+  readImage?(
+    ref: NonNullable<ImageBlock['attachment']>,
+    signal?: AbortSignal,
+  ): Promise<RequestImageAttachmentLike>;
 }
 
 export interface FileBlock {
@@ -202,7 +236,7 @@ export interface LlmAdapterLike {
     provider: string,
     model: string,
     image: { width: number; height: number; bytes: number },
-  ): { width: number; height: number; maxImageBytes: number; imageTargetBytes: number };
+  ): { width: number; height: number; maxBytes: number; maxImageBytes: number; imageTargetBytes: number };
   listModels(provider: string): Promise<readonly LlmModelInfo[]>;
   resolveModel(provider: string, model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo>;
   prepareCall(provider: string, model: string, signal?: AbortSignal): Promise<PreparedAdapterCall>;
@@ -249,6 +283,20 @@ export function createLlmFailureError(
     writable: true,
   });
   return err;
+}
+
+export function isLlmFailureError(
+  err: unknown,
+): err is Error & { code: string; failure: LlmFailure } {
+  if (!(err instanceof Error)) return false;
+  const rec = err as unknown as Record<string, unknown>;
+  const failure = rec.failure as Record<string, unknown> | undefined;
+  return (
+    typeof rec.code === 'string'
+    && Boolean(failure)
+    && typeof failure?.code === 'string'
+    && typeof failure?.message === 'string'
+  );
 }
 
 export function classifyCliFailureCode(detail: string): { code: string; message: string } {

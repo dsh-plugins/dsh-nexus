@@ -8,10 +8,29 @@ export interface CapturedToolCall {
   readonly arguments: string;
 }
 
+export type McpToolResultContent =
+  | { readonly type: 'text'; readonly text: string }
+  | { readonly type: 'image'; readonly data: string; readonly mimeType: string };
+
+export interface McpToolCallResultPayload {
+  readonly content: readonly McpToolResultContent[];
+  readonly isError: boolean;
+}
+
+export type BridgeToolServerMode = 'handoff' | 'deferred';
+
 export interface BridgeToolServerOptions {
   readonly coalesceMs?: number;
   readonly maxCoalesceMs?: number;
   readonly serverName?: string;
+  readonly mode?: BridgeToolServerMode;
+  readonly onClientDisconnect?: (callId: string) => void;
+}
+
+export interface BeginBatchOptions {
+  readonly expectedCallIds?: readonly string[];
+  readonly coalesceMs?: number;
+  readonly maxCoalesceMs?: number;
 }
 
 interface MappedBridgeTool {
@@ -23,6 +42,28 @@ interface MappedBridgeTool {
 
 interface HeldCallResponder {
   respond: () => void;
+}
+
+interface PendingDeferredCall {
+  readonly call: CapturedToolCall;
+  readonly resolve: (payload: McpToolCallResultPayload) => void;
+  cleanup?: () => void;
+  disconnected: boolean;
+  settled: boolean;
+}
+
+interface ActiveBatchWaiter {
+  readonly calls: CapturedToolCall[];
+  readonly seenIds: Set<string>;
+  expectedCallIds: Set<string> | undefined;
+  readonly coalesceMs: number;
+  readonly maxCoalesceMs: number;
+  firstCaptureAt: number;
+  timer: NodeJS.Timeout | undefined;
+  settled: boolean;
+  readonly resolve: (calls: CapturedToolCall[]) => void;
+  readonly reject: (err: Error) => void;
+  readonly promise: Promise<CapturedToolCall[]>;
 }
 
 interface SseClient {
@@ -43,10 +84,15 @@ export class BridgeToolServer {
   private readonly coalesceMs: number;
   private readonly maxCoalesceMs: number;
   private readonly serverName: string;
+  private readonly mode: BridgeToolServerMode;
+  private readonly onClientDisconnect: ((callId: string) => void) | undefined;
   private readonly bridgeTools: MappedBridgeTool[] = [];
   private readonly bridgeToOriginal = new Map<string, string>();
   private readonly captured: CapturedToolCall[] = [];
   private readonly heldResponders: HeldCallResponder[] = [];
+  private readonly pendingDeferredCalls = new Map<string, PendingDeferredCall>();
+  private readonly queuedDeferredCalls: CapturedToolCall[] = [];
+  private activeBatch: ActiveBatchWaiter | undefined;
   private readonly sseClients = new Map<string, SseClient>();
 
   private server: Server | undefined;
@@ -63,6 +109,8 @@ export class BridgeToolServer {
     this.coalesceMs = options.coalesceMs ?? 60;
     this.maxCoalesceMs = options.maxCoalesceMs ?? 150;
     this.serverName = options.serverName ?? 'dsh_bridge';
+    this.mode = options.mode ?? 'handoff';
+    this.onClientDisconnect = options.onClientDisconnect;
 
     const usedNames = new Set<string>();
     for (let i = 0; i < tools.length; i += 1) {
@@ -140,6 +188,21 @@ export class BridgeToolServer {
       this.coalesceTimer = undefined;
     }
     this.flushHeldResponders();
+    this.rejectAllPendingCalls('BridgeToolServer stopped');
+    if (this.activeBatch && !this.activeBatch.settled) {
+      const batch = this.activeBatch;
+      this.activeBatch = undefined;
+      batch.settled = true;
+      if (batch.timer) {
+        clearTimeout(batch.timer);
+        batch.timer = undefined;
+      }
+      if (batch.calls.length > 0) {
+        batch.resolve([...batch.calls]);
+      } else {
+        batch.reject(new Error('BridgeToolServer stopped before capturing batch calls'));
+      }
+    }
     if (!this.settled) {
       this.settled = true;
       if (this.captured.length > 0) {
@@ -177,6 +240,128 @@ export class BridgeToolServer {
 
   waitForCapturedCalls(): Promise<CapturedToolCall[]> {
     return this.waitPromise;
+  }
+
+  /**
+   * Deferred mode: start waiting for the next batch of live tool calls without returning
+   * placeholder errors. Captured calls remain suspended until resolveToolCall() is invoked.
+   */
+  beginBatch(options: BeginBatchOptions = {}): Promise<CapturedToolCall[]> {
+    if (this.mode !== 'deferred') {
+      throw new Error('beginBatch() requires BridgeToolServer mode="deferred"');
+    }
+    if (this.closed) {
+      return Promise.reject(new Error('BridgeToolServer is already closed'));
+    }
+    if (this.activeBatch && !this.activeBatch.settled) {
+      this.cancelActiveBatch('Superseded by a new tool call batch');
+    }
+
+    let resolveBatch!: (calls: CapturedToolCall[]) => void;
+    let rejectBatch!: (err: Error) => void;
+    const promise = new Promise<CapturedToolCall[]>((resolve, reject) => {
+      resolveBatch = resolve;
+      rejectBatch = reject;
+    });
+    promise.catch(() => {});
+
+    const expected =
+      options.expectedCallIds && options.expectedCallIds.length > 0
+        ? new Set(options.expectedCallIds.filter((id) => id.trim().length > 0))
+        : undefined;
+
+    const batch: ActiveBatchWaiter = {
+      calls: [],
+      seenIds: new Set(),
+      expectedCallIds: expected && expected.size > 0 ? expected : undefined,
+      coalesceMs: options.coalesceMs ?? Math.min(this.coalesceMs, 35),
+      maxCoalesceMs: options.maxCoalesceMs ?? Math.min(this.maxCoalesceMs, 120),
+      firstCaptureAt: 0,
+      timer: undefined,
+      settled: false,
+      resolve: resolveBatch,
+      reject: rejectBatch,
+      promise,
+    };
+    this.activeBatch = batch;
+
+    if (this.queuedDeferredCalls.length > 0) {
+      const queued = this.queuedDeferredCalls.splice(0, this.queuedDeferredCalls.length);
+      for (const call of queued) {
+        this.pushCallToActiveBatch(call);
+      }
+    }
+
+    return promise;
+  }
+
+  /**
+   * Hint the expected call IDs for the current deferred batch (e.g., from Claude's assistant tool_use frame)
+   * so the batch settles immediately once all expected HTTP tools/call invocations arrive.
+   */
+  setExpectedBatchCallIds(callIds: readonly string[]): void {
+    const batch = this.activeBatch;
+    if (!batch || batch.settled) return;
+    const cleaned = callIds.map((id) => id.trim()).filter(Boolean);
+    if (cleaned.length === 0) return;
+    batch.expectedCallIds = new Set(cleaned);
+    this.trySettleBatchImmediately(batch);
+  }
+
+  cancelActiveBatch(reason = 'Batch cancelled'): void {
+    const batch = this.activeBatch;
+    if (!batch || batch.settled) return;
+    this.activeBatch = undefined;
+    batch.settled = true;
+    if (batch.timer) {
+      clearTimeout(batch.timer);
+      batch.timer = undefined;
+    }
+    batch.reject(new Error(reason));
+  }
+
+  hasPendingCalls(): boolean {
+    return this.pendingDeferredCalls.size > 0;
+  }
+
+  getPendingCallIds(): string[] {
+    return [...this.pendingDeferredCalls.keys()];
+  }
+
+  isPendingCallAlive(callId: string): boolean {
+    const pending = this.pendingDeferredCalls.get(callId);
+    return Boolean(pending && !pending.settled && !pending.disconnected);
+  }
+
+  resolveToolCall(callId: string, payload: McpToolCallResultPayload): boolean {
+    const pending = this.pendingDeferredCalls.get(callId);
+    if (!pending || pending.settled) {
+      return false;
+    }
+    pending.settled = true;
+    pending.cleanup?.();
+    this.pendingDeferredCalls.delete(callId);
+    if (pending.disconnected) {
+      return false;
+    }
+    pending.resolve(payload);
+    return true;
+  }
+
+  rejectAllPendingCalls(reason: string): void {
+    for (const [callId, pending] of this.pendingDeferredCalls.entries()) {
+      this.pendingDeferredCalls.delete(callId);
+      if (pending.settled) continue;
+      pending.settled = true;
+      pending.cleanup?.();
+      if (!pending.disconnected) {
+        pending.resolve({
+          content: [{ type: 'text', text: `[dsh-nexus] ${reason}` }],
+          isError: true,
+        });
+      }
+    }
+    this.queuedDeferredCalls.length = 0;
   }
 
   resolveOriginalToolName(rawName: string): string | undefined {
@@ -277,7 +462,7 @@ export class BridgeToolServer {
       const sseClient = this.sseClients.get(sessionId);
 
       const handleOne = async (rpc: Record<string, unknown>): Promise<unknown | null> => {
-        return this.processRpcMessage(rpc);
+        return this.processRpcMessage(rpc, req, res);
       };
 
       if (sseClient) {
@@ -330,7 +515,7 @@ export class BridgeToolServer {
       if (Array.isArray(payload)) {
         const replies = (
           await Promise.all(
-            payload.filter(isPlainObject).map((item) => this.processRpcMessage(item)),
+            payload.filter(isPlainObject).map((item) => this.processRpcMessage(item, req, res)),
           )
         ).filter((r) => r !== null);
         if (replies.length === 0) {
@@ -349,7 +534,10 @@ export class BridgeToolServer {
         });
         return;
       }
-      const reply = await this.processRpcMessage(payload);
+      const reply = await this.processRpcMessage(payload, req, res);
+      if (res.writableEnded || res.destroyed) {
+        return;
+      }
       if (reply === null) {
         res.writeHead(202);
         res.end();
@@ -362,7 +550,11 @@ export class BridgeToolServer {
     sendJson(res, 404, { error: 'Not found' });
   }
 
-  private async processRpcMessage(rpc: Record<string, unknown>): Promise<Record<string, unknown> | null> {
+  private async processRpcMessage(
+    rpc: Record<string, unknown>,
+    req?: IncomingMessage,
+    res?: ServerResponse,
+  ): Promise<Record<string, unknown> | null> {
     const id = rpc.id as string | number | null | undefined;
     const method = typeof rpc.method === 'string' ? rpc.method : '';
     const params = isPlainObject(rpc.params) ? rpc.params : {};
@@ -422,11 +614,90 @@ export class BridgeToolServer {
         };
       }
 
+      const meta = isPlainObject(params._meta) ? params._meta : {};
+      const nativeCallId =
+        (typeof meta['claudecode/toolUseId'] === 'string' && meta['claudecode/toolUseId'].trim())
+        || (typeof meta.toolUseId === 'string' && meta.toolUseId.trim())
+        || '';
+
       const call: CapturedToolCall = {
-        id: `call_${randomUUID().replace(/-/g, '').slice(0, 20)}`,
+        id: nativeCallId || `call_${randomUUID().replace(/-/g, '').slice(0, 20)}`,
         name: originalName,
         arguments: serializeToolArguments(params.arguments),
       };
+
+      if (this.mode === 'deferred') {
+        if (this.closed) {
+          return {
+            jsonrpc: '2.0',
+            id: id ?? null,
+            result: {
+              content: [{ type: 'text', text: '[dsh-nexus] Bridge server is closed.' }],
+              isError: true,
+            },
+          };
+        }
+
+        const existingPending = this.pendingDeferredCalls.get(call.id);
+        if (existingPending && !existingPending.settled && !existingPending.disconnected) {
+          return {
+            jsonrpc: '2.0',
+            id: id ?? null,
+            result: {
+              content: [
+                {
+                  type: 'text',
+                  text: `[dsh-nexus] Duplicate in-flight tool call id "${call.id}" rejected.`,
+                },
+              ],
+              isError: true,
+            },
+          };
+        }
+
+        const resultPayload = await new Promise<McpToolCallResultPayload>((resolvePayload) => {
+          const pending: PendingDeferredCall = {
+            call,
+            resolve: resolvePayload,
+            disconnected: false,
+            settled: false,
+          };
+          this.pendingDeferredCalls.set(call.id, pending);
+
+          const onClose = () => {
+            if (pending.settled || res?.writableEnded) return;
+            pending.disconnected = true;
+            pending.settled = true;
+            const isCurrent = this.pendingDeferredCalls.get(call.id) === pending;
+            if (isCurrent) {
+              this.pendingDeferredCalls.delete(call.id);
+            }
+            resolvePayload({
+              content: [{ type: 'text', text: '[dsh-nexus] MCP client disconnected before tool result.' }],
+              isError: true,
+            });
+            if (isCurrent) {
+              this.onClientDisconnect?.(call.id);
+            }
+          };
+          pending.cleanup = () => {
+            res?.removeListener('close', onClose);
+          };
+          res?.once('close', onClose);
+
+          this.pushCallToActiveBatch(call);
+        });
+
+        return {
+          jsonrpc: '2.0',
+          id: id ?? null,
+          result: {
+            content: resultPayload.content,
+            isError: resultPayload.isError,
+          },
+        };
+      }
+
       this.captured.push(call);
 
       const responseReady = new Promise<void>((resolveRespond) => {
@@ -480,6 +751,61 @@ export class BridgeToolServer {
       this.flushHeldResponders();
     }, delay);
     this.coalesceTimer.unref?.();
+  }
+
+  private pushCallToActiveBatch(call: CapturedToolCall): void {
+    const batch = this.activeBatch;
+    if (!batch || batch.settled) {
+      this.queuedDeferredCalls.push(call);
+      return;
+    }
+    if (!batch.seenIds.has(call.id)) {
+      batch.seenIds.add(call.id);
+      batch.calls.push(call);
+    }
+    if (this.trySettleBatchImmediately(batch)) {
+      return;
+    }
+    const now = Date.now();
+    if (!batch.firstCaptureAt) {
+      batch.firstCaptureAt = now;
+    }
+    if (batch.timer) {
+      clearTimeout(batch.timer);
+    }
+    const elapsed = now - batch.firstCaptureAt;
+    const remainingCap = Math.max(0, batch.maxCoalesceMs - elapsed);
+    const delay = Math.min(batch.coalesceMs, remainingCap);
+    batch.timer = setTimeout(() => {
+      this.settleBatch(batch);
+    }, delay);
+    batch.timer.unref?.();
+  }
+
+  private trySettleBatchImmediately(batch: ActiveBatchWaiter): boolean {
+    if (batch.settled || !batch.expectedCallIds || batch.expectedCallIds.size === 0) {
+      return false;
+    }
+    for (const expectedId of batch.expectedCallIds) {
+      if (!batch.seenIds.has(expectedId)) {
+        return false;
+      }
+    }
+    this.settleBatch(batch);
+    return true;
+  }
+
+  private settleBatch(batch: ActiveBatchWaiter): void {
+    if (batch.settled) return;
+    batch.settled = true;
+    if (batch.timer) {
+      clearTimeout(batch.timer);
+      batch.timer = undefined;
+    }
+    if (this.activeBatch === batch) {
+      this.activeBatch = undefined;
+    }
+    batch.resolve([...batch.calls]);
   }
 
   private flushHeldResponders(): void {

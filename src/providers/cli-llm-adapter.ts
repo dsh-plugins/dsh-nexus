@@ -17,10 +17,12 @@ import type { ConfigStore } from '../host/config-store.js';
 import { probeAgyCli, runAgyStreamTurn } from './agy-driver.js';
 import { probeClaudeCli, runClaudeStreamTurn } from './claude-driver.js';
 import { probeCodexCli, runCodexStreamTurn } from './codex-driver.js';
-import type { CliProbeResult } from './driver-types.js';
+import type { CliProbeResult, DriverTurnContext } from './driver-types.js';
+import { CliSessionManager, type CliSessionManagerOptions } from './session-manager.js';
 import {
   createLlmFailureError,
   type AdapterRegistrationHandle,
+  type AttachmentStoreLike,
   type GenerateOptions,
   type LlmAdapterLike,
   type LlmModelInfo,
@@ -28,9 +30,11 @@ import {
   type LlmReasoningEffortInfo,
   type LlmResolvedModelInfo,
   type LlmRuntimeLike,
+  type ModelModality,
   type PreparedAdapterCall,
   type StreamChunk,
 } from './dsh-llm-types.js';
+import { DEFAULT_IMAGE_MAX_BYTES, DEFAULT_IMAGE_MAX_DIMENSION } from './image-loader.js';
 import { StreamChunkChannel } from './stream-emitter.js';
 
 const DEFAULT_CACHE_TTL_MS = 5 * 60_000;
@@ -45,12 +49,14 @@ export interface CliDriverFns {
     binPath: string | undefined,
     timeoutMs: number,
     emitter: StreamChunkChannel,
+    turnContext?: DriverTurnContext,
   ): Promise<void>;
   runClaudeTurn(
     options: GenerateOptions,
     binPath: string | undefined,
     timeoutMs: number,
     emitter: StreamChunkChannel,
+    turnContext?: DriverTurnContext,
   ): Promise<void>;
   runAgyTurn(
     options: GenerateOptions,
@@ -58,6 +64,7 @@ export interface CliDriverFns {
     envJson: string | undefined,
     timeoutMs: number,
     emitter: StreamChunkChannel,
+    turnContext?: DriverTurnContext,
   ): Promise<void>;
 }
 
@@ -81,6 +88,10 @@ export interface CliProviderRegistryOptions {
   configStore: ConfigStore;
   drivers?: Partial<CliDriverFns>;
   cacheTtlMs?: number;
+  sessionManager?: CliSessionManager;
+  sessionManagerOptions?: CliSessionManagerOptions;
+  getAttachments?: () => AttachmentStoreLike | undefined;
+  onClaudeRateLimit?: (event: Record<string, unknown>) => void;
   log?: { info?(msg: string): void; warn(msg: string): void; error(msg: string, err?: unknown): void };
 }
 
@@ -108,11 +119,13 @@ export class CliLlmAdapter implements LlmAdapterLike {
     _model: string,
     image: { width: number; height: number; bytes: number },
   ) {
+    const targetBytes = Math.min(Math.max(1, image.bytes), DEFAULT_IMAGE_MAX_BYTES);
     return {
-      width: image.width,
-      height: image.height,
-      maxImageBytes: image.bytes,
-      imageTargetBytes: image.bytes,
+      width: Math.min(Math.max(1, image.width), DEFAULT_IMAGE_MAX_DIMENSION),
+      height: Math.min(Math.max(1, image.height), DEFAULT_IMAGE_MAX_DIMENSION),
+      maxBytes: DEFAULT_IMAGE_MAX_BYTES,
+      maxImageBytes: DEFAULT_IMAGE_MAX_BYTES,
+      imageTargetBytes: targetBytes,
     };
   }
 
@@ -134,7 +147,7 @@ export class CliLlmAdapter implements LlmAdapterLike {
         id,
         name,
         ...(model.description?.trim() ? { description: model.description.trim() } : {}),
-        inputModalities: ['text'],
+        inputModalities: resolveInputModalities(model, probe.supportsImageInput),
       });
     }
     return out;
@@ -156,7 +169,10 @@ export class CliLlmAdapter implements LlmAdapterLike {
 
     const probe = await raceSignal(this.registry.ensureProbed(entry.kind), signal);
     const matched = probe.models.find((m) => m.id === model);
-    return toResolvedModelInfo(entry.providerId, model, matched);
+    return toResolvedModelInfo(entry.providerId, model, matched, {
+      supportsImageInput: probe.supportsImageInput,
+      defaultContextWindow: probe.defaultContextWindow,
+    });
   }
 
   async prepareCall(provider: string, model: string, signal?: AbortSignal): Promise<PreparedAdapterCall> {
@@ -193,6 +209,8 @@ export class CliProviderRegistry {
   private readonly cacheTtlMs: number;
   private readonly log: { info?(msg: string): void; warn(msg: string): void; error(msg: string, err?: unknown): void };
   private readonly adapter: CliLlmAdapter;
+  private readonly sessionManager: CliSessionManager;
+  private readonly ownsSessionManager: boolean;
 
   private config: NexusProvidersConfig = DEFAULT_PROVIDERS_CONFIG;
   private readonly probes = new Map<CliKind, CachedProbe>();
@@ -210,6 +228,17 @@ export class CliProviderRegistry {
       error: (msg, err) => console.error(`[dsh-nexus] ${msg}`, err),
     };
     this.adapter = new CliLlmAdapter(this);
+    if (options.sessionManager) {
+      this.sessionManager = options.sessionManager;
+      this.ownsSessionManager = false;
+    } else {
+      this.sessionManager = new CliSessionManager(options.sessionManagerOptions);
+      this.ownsSessionManager = true;
+    }
+  }
+
+  getSessionManager(): CliSessionManager {
+    return this.sessionManager;
   }
 
   async initialize(): Promise<void> {
@@ -316,8 +345,14 @@ export class CliProviderRegistry {
 
     const refreshTargets: CliKind[] = [];
     for (const entry of CLI_PROVIDER_CATALOG) {
-      if (this.signatureFor(entry.kind, prevConfig) !== this.signatureFor(entry.kind, nextConfig)) {
+      const signatureChanged =
+        this.signatureFor(entry.kind, prevConfig) !== this.signatureFor(entry.kind, nextConfig);
+      const disabledNow = this.isEnabled(entry.kind, prevConfig) && !this.isEnabled(entry.kind, nextConfig);
+      if (signatureChanged) {
         refreshTargets.push(entry.kind);
+      }
+      if (signatureChanged || disabledNow) {
+        await this.sessionManager.invalidateByKind(entry.kind);
       }
     }
 
@@ -400,12 +435,30 @@ export class CliProviderRegistry {
     }
 
     const timeoutMs = configSnapshot.requestTimeoutMs;
+    const attachments = this.options.getAttachments?.();
+    const turnContext: DriverTurnContext = {
+      sessionManager: this.sessionManager,
+      ...(attachments ? { attachments } : {}),
+      ...(this.options.onClaudeRateLimit ? { onClaudeRateLimit: this.options.onClaudeRateLimit } : {}),
+    };
     if (kind === 'codex') {
-      await this.drivers.runCodexTurn(options, configSnapshot.providers.codex.binPath || undefined, timeoutMs, emitter);
+      await this.drivers.runCodexTurn(
+        options,
+        configSnapshot.providers.codex.binPath || undefined,
+        timeoutMs,
+        emitter,
+        turnContext,
+      );
       return;
     }
     if (kind === 'claude') {
-      await this.drivers.runClaudeTurn(options, configSnapshot.providers.claude.binPath || undefined, timeoutMs, emitter);
+      await this.drivers.runClaudeTurn(
+        options,
+        configSnapshot.providers.claude.binPath || undefined,
+        timeoutMs,
+        emitter,
+        turnContext,
+      );
       return;
     }
     await this.drivers.runAgyTurn(
@@ -414,6 +467,7 @@ export class CliProviderRegistry {
       configSnapshot.providers.agy.envJson || '',
       timeoutMs,
       emitter,
+      turnContext,
     );
   }
 
@@ -483,6 +537,11 @@ export class CliProviderRegistry {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    if (this.ownsSessionManager) {
+      void this.sessionManager.disposeAll().catch((err) => {
+        this.log.warn(`清理 CLI 热会话失败: ${String(err)}`);
+      });
+    }
     const reg = this.registration;
     this.registration = undefined;
     this.registeredProviders = [];
@@ -492,6 +551,25 @@ export class CliProviderRegistry {
       } catch (err) {
         this.log.warn(`注销 CLI LlmAdapter 失败: ${String(err)}`);
       }
+    }
+  }
+
+  async disposeAsync(): Promise<void> {
+    if (!this.disposed) {
+      this.disposed = true;
+      const reg = this.registration;
+      this.registration = undefined;
+      this.registeredProviders = [];
+      if (reg) {
+        try {
+          reg();
+        } catch (err) {
+          this.log.warn(`注销 CLI LlmAdapter 失败: ${String(err)}`);
+        }
+      }
+    }
+    if (this.ownsSessionManager) {
+      await this.sessionManager.disposeAll();
     }
   }
 
@@ -511,14 +589,24 @@ export function toResolvedModelInfo(
   providerId: CliProviderId,
   modelId: string,
   discovered: DiscoveredCliModel | undefined,
+  probeDefaults?: {
+    readonly supportsImageInput?: boolean;
+    readonly defaultContextWindow?: number;
+  },
 ): LlmResolvedModelInfo {
   const name = discovered?.name?.trim() || modelId;
+  const fallbackWindow =
+    typeof probeDefaults?.defaultContextWindow === 'number'
+    && Number.isInteger(probeDefaults.defaultContextWindow)
+    && probeDefaults.defaultContextWindow > 0
+      ? probeDefaults.defaultContextWindow
+      : DEFAULT_CONTEXT_WINDOW;
   const contextWindow =
     typeof discovered?.contextWindow === 'number'
     && Number.isInteger(discovered.contextWindow)
     && discovered.contextWindow > 0
       ? discovered.contextWindow
-      : DEFAULT_CONTEXT_WINDOW;
+      : fallbackWindow;
 
   const efforts = normalizeReasoningEfforts(discovered);
   const defaultEffortRaw = discovered?.defaultReasoningEffort?.trim();
@@ -533,7 +621,7 @@ export function toResolvedModelInfo(
     name,
     ...(discovered?.description?.trim() ? { description: discovered.description.trim() } : {}),
     context: { contextWindow },
-    inputModalities: ['text'],
+    inputModalities: resolveInputModalities(discovered, probeDefaults?.supportsImageInput),
     ...(efforts.length > 0
       ? {
           reasoning: {
@@ -543,6 +631,26 @@ export function toResolvedModelInfo(
         }
       : {}),
   };
+}
+
+function resolveInputModalities(
+  discovered: DiscoveredCliModel | undefined,
+  probeSupportsImage?: boolean,
+): readonly ModelModality[] {
+  if (Array.isArray(discovered?.inputModalities) && discovered.inputModalities.length > 0) {
+    const out: ModelModality[] = [];
+    for (const mod of discovered.inputModalities) {
+      if ((mod === 'text' || mod === 'image') && !out.includes(mod)) {
+        out.push(mod);
+      }
+    }
+    if (!out.includes('text')) out.unshift('text');
+    return out;
+  }
+  if (probeSupportsImage) {
+    return ['text', 'image'];
+  }
+  return ['text'];
 }
 
 function normalizeReasoningEfforts(discovered: DiscoveredCliModel | undefined): LlmReasoningEffortInfo[] {

@@ -1,13 +1,14 @@
 import { access, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import type { LlmRuntimeLike } from '../providers/dsh-llm-types.js';
+import type { AttachmentStoreLike, LlmRuntimeLike } from '../providers/dsh-llm-types.js';
 import { CliProviderRegistry } from '../providers/cli-llm-adapter.js';
 import { ConfigStore } from './config-store.js';
 import { registerNexusHttpApi, type WebServerLike } from './http-api.js';
 
 export interface HostCordisContextLike {
   llm: LlmRuntimeLike;
+  get?<T = unknown>(name: string): T | undefined;
   logger?: {
     info?(msg: string): void;
     warn(msg: string): void;
@@ -54,6 +55,7 @@ export async function startNexusHost(ctx: HostCordisContextLike): Promise<CliPro
   const registry = new CliProviderRegistry({
     llm: ctx.llm,
     configStore,
+    getAttachments: () => ctx.get?.<AttachmentStoreLike>('attachments'),
     log,
   });
 
