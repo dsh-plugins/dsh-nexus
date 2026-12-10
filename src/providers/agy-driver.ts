@@ -1,5 +1,5 @@
 import type { ChildProcess } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BridgeToolServer, type CapturedToolCall, type McpToolCallResultPayload } from '../bridge/mcp-tool-bridge.js';
@@ -13,19 +13,21 @@ import {
 import {
   classifyCliFailureCode,
   type GenerateOptions,
-  type ImageBlock,
   type RequestMessage,
   type TokenUsage,
   type ToolSchema,
 } from './dsh-llm-types.js';
 import { asRecord, extractFirstLine, pickStr, terminateChildProcess, type CliProbeResult, type DriverTurnContext } from './driver-types.js';
 import {
+  buildMultimodalTurnInput,
+  resolveImageBlocks,
+  type BuiltMultimodalTurnInput,
+} from './image-loader.js';
+import {
   computeStableHash,
   computeToolsFingerprint,
   createStopSequenceFilter,
   extractSystemAndMessages,
-  serializeGenerateOptions,
-  serializeMessagesDelta,
   type StopSequenceFilter,
 } from './prompt-serializer.js';
 import { CliSessionManager, type ManagedCliSession, type SessionTurnOutcome } from './session-manager.js';
@@ -34,8 +36,13 @@ import {
   parseToolResultMessage,
   toMcpToolResultPayload,
   type ParsedToolResultMessage,
-  type ResolvedImageData,
 } from './tool-result-format.js';
+
+export const DEFAULT_AGY_CONTEXT_WINDOW = 1_048_576;
+
+export type AgyAcpPromptBlock =
+  | { readonly type: 'text'; readonly text: string }
+  | { readonly type: 'image'; readonly data: string; readonly mimeType: string };
 
 export const FALLBACK_AGY_MODELS: readonly DiscoveredCliModel[] = [
   {
@@ -101,11 +108,14 @@ export async function probeAgyCli(binPath?: string, envJson = ''): Promise<CliPr
 
   try {
     const parsed = await probeLiveAgyModels(command, env);
+    const defaultContextWindow = parsed.observedContextWindow ?? DEFAULT_AGY_CONTEXT_WINDOW;
     if (parsed.models.length > 0) {
       return {
         installed: true,
         ...(version ? { version } : {}),
         executable,
+        supportsImageInput: parsed.supportsImageInput,
+        defaultContextWindow,
         models: parsed.models,
       };
     }
@@ -113,6 +123,8 @@ export async function probeAgyCli(binPath?: string, envJson = ''): Promise<CliPr
       installed: true,
       ...(version ? { version } : {}),
       executable,
+      supportsImageInput: parsed.supportsImageInput,
+      defaultContextWindow,
       error: 'agy acp 未返回可用模型，已使用默认列表。',
       models: [...FALLBACK_AGY_MODELS],
     };
@@ -121,6 +133,7 @@ export async function probeAgyCli(binPath?: string, envJson = ''): Promise<CliPr
       installed: true,
       ...(version ? { version } : {}),
       executable,
+      defaultContextWindow: DEFAULT_AGY_CONTEXT_WINDOW,
       error: `实时探测 AGY 模型列表失败，已回退默认列表：${err instanceof Error ? err.message : String(err)}`,
       models: [...FALLBACK_AGY_MODELS],
     };
@@ -134,6 +147,8 @@ async function probeLiveAgyModels(
   models: DiscoveredCliModel[];
   defaultModelId?: string;
   defaultReasoningEffort?: string;
+  supportsImageInput: boolean;
+  observedContextWindow?: number;
 }> {
   const { child } = spawnCli(command, ['acp'], { cwd: tmpdir(), env });
 
@@ -149,6 +164,7 @@ async function probeLiveAgyModels(
   let rpc: LineRpcChannel | undefined;
   let onError: ((err: Error) => void) | undefined;
   let onExit: ((code: number | null, signal: NodeJS.Signals | null) => void) | undefined;
+  let observedContextWindow: number | undefined;
 
   try {
     const earlyExit = new Promise<never>((_resolve, reject) => {
@@ -165,8 +181,25 @@ async function probeLiveAgyModels(
       child.once('exit', onExit);
     });
 
-    rpc = new LineRpcChannel(child.stdout, child.stdin, () => {}, () => {});
-    await Promise.race([
+    rpc = new LineRpcChannel(
+      child.stdout,
+      child.stdin,
+      (msg) => {
+        if (msg.method === 'session/update') {
+          const update = asRecord(asRecord(msg.params).update);
+          if (
+            update.sessionUpdate === 'usage_update'
+            && typeof update.size === 'number'
+            && Number.isFinite(update.size)
+            && update.size > 0
+          ) {
+            observedContextWindow = Math.trunc(update.size);
+          }
+        }
+      },
+      () => {},
+    );
+    const initRes = await Promise.race([
       rpc.request(
         'initialize',
         {
@@ -178,6 +211,8 @@ async function probeLiveAgyModels(
       ),
       earlyExit,
     ]);
+    const supportsImageInput =
+      asRecord(asRecord(asRecord(initRes).agentCapabilities).promptCapabilities).image === true;
 
     const sessionRes = await Promise.race([
       rpc.request('session/new', { cwd: tmpdir(), mcpServers: [] }, 10_000),
@@ -230,10 +265,19 @@ async function probeLiveAgyModels(
         }
         enriched.push(model);
       }
-      return { ...parsed, models: enriched };
+      return {
+        ...parsed,
+        models: enriched,
+        supportsImageInput,
+        ...(observedContextWindow !== undefined ? { observedContextWindow } : {}),
+      };
     }
 
-    return parsed;
+    return {
+      ...parsed,
+      supportsImageInput,
+      ...(observedContextWindow !== undefined ? { observedContextWindow } : {}),
+    };
   } finally {
     if (onError) child.removeListener('error', onError);
     if (onExit) child.removeListener('exit', onExit);
@@ -614,7 +658,7 @@ export class AgyPersistentSession implements ManagedCliSession {
     this.sendCancel();
   }
 
-  startPrompt(promptText: string, timeoutMs: number): InFlightAgyPrompt {
+  startPrompt(prompt: string | readonly AgyAcpPromptBlock[], timeoutMs: number): InFlightAgyPrompt {
     this.suspendedFailure = undefined;
     this.awaitingToolResults = false;
     this.awaitingToolCallIds = [];
@@ -623,11 +667,13 @@ export class AgyPersistentSession implements ManagedCliSession {
       MAX_SET_TIMEOUT_MS,
       Math.max(timeoutMs, MIN_LONG_LIVED_PROMPT_RPC_TIMEOUT_MS),
     );
+    const promptBlocks: readonly AgyAcpPromptBlock[] =
+      typeof prompt === 'string' ? [{ type: 'text', text: prompt }] : prompt;
     const rawPromise = this.rpc.request(
       'session/prompt',
       {
         sessionId: this.remoteSessionId,
-        prompt: [{ type: 'text', text: promptText }],
+        prompt: promptBlocks,
       },
       rpcTimeoutMs,
     );
@@ -1041,24 +1087,36 @@ async function createAgyPersistentSession(params: {
   }
 }
 
-async function resolveToolResultImages(images: readonly ImageBlock[]): Promise<ResolvedImageData[]> {
-  if (images.length === 0) return [];
-  const resolved: ResolvedImageData[] = [];
-  for (const img of images) {
-    if (img.offloaded) continue;
-    const filePath = img.attachment?.path || img.attachment?.filePath;
-    if (!filePath) continue;
-    try {
-      const buf = await readFile(filePath);
-      resolved.push({
-        base64: buf.toString('base64'),
-        mediaType: img.attachment?.mediaType || img.attachment?.mimeType || 'image/png',
+function buildAgyPromptBlocks(
+  built: BuiltMultimodalTurnInput,
+  systemPrompt?: string,
+): AgyAcpPromptBlock[] {
+  if (!built.hasImages) {
+    const text = systemPrompt
+      ? `[System Instructions]\n${systemPrompt}\n\n[Conversation]\n${built.fallbackText}`
+      : built.fallbackText;
+    return [{ type: 'text', text }];
+  }
+
+  const blocks: AgyAcpPromptBlock[] = [];
+  if (systemPrompt) {
+    blocks.push({
+      type: 'text',
+      text: `[System Instructions]\n${systemPrompt}\n\n[Conversation]`,
+    });
+  }
+  for (const part of built.parts) {
+    if (part.type === 'text') {
+      blocks.push({ type: 'text', text: part.text });
+    } else {
+      blocks.push({
+        type: 'image',
+        data: part.image.base64,
+        mimeType: part.image.mediaType,
       });
-    } catch {
-      // ignore unreadable image attachment and preserve text payload
     }
   }
-  return resolved;
+  return blocks;
 }
 
 async function runTurnOnPersistentSession(
@@ -1072,6 +1130,7 @@ async function runTurnOnPersistentSession(
   options: GenerateOptions,
   timeoutMs: number,
   emitter: StreamChunkChannel,
+  turnContext?: DriverTurnContext,
 ): Promise<SessionTurnOutcome> {
   if (options.signal?.aborted) {
     emitter.finishAborted('Request aborted before starting Antigravity turn');
@@ -1090,12 +1149,29 @@ async function runTurnOnPersistentSession(
     }
 
     resolvedToolPayloads = [];
-    for (const parsed of parsedTools) {
-      const images = await resolveToolResultImages(parsed.images);
-      resolvedToolPayloads.push({
-        callId: parsed.callId.trim(),
-        payload: toMcpToolResultPayload(parsed, images),
-      });
+    try {
+      for (const parsed of parsedTools) {
+        const images =
+          parsed.images.length > 0
+            ? await resolveImageBlocks(parsed.images, {
+                attachments: turnContext?.attachments,
+                signal: options.signal,
+              })
+            : [];
+        resolvedToolPayloads.push({
+          callId: parsed.callId.trim(),
+          payload: toMcpToolResultPayload(parsed, images),
+        });
+      }
+    } catch (err) {
+      if (options.signal?.aborted) {
+        session.abortInFlight('Request aborted before resuming Antigravity tool call');
+        emitter.finishAborted('Request aborted before resuming Antigravity tool call');
+        return { keepSession: false };
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      emitter.finishError('TRANSPORT', msg);
+      return { keepSession: false };
     }
 
     if (options.signal?.aborted) {
@@ -1234,17 +1310,21 @@ async function runTurnOnPersistentSession(
         }
       }
     } else {
-      const promptText =
-        mode === 'cold'
-          ? (() => {
-              const userDelta = serializeMessagesDelta(deltaMessages, { isContinuation: false });
-              return systemPrompt
-                ? `[System Instructions]\n${systemPrompt}\n\n[Conversation]\n${userDelta}`
-                : userDelta;
-            })()
-          : serializeMessagesDelta(deltaMessages, { isContinuation: true });
+      const builtPrompt = await buildMultimodalTurnInput(deltaMessages, {
+        isContinuation: mode === 'continue',
+        attachments: turnContext?.attachments,
+        signal: options.signal,
+      });
+      if (turnSettled || options.signal?.aborted || emitter.hasEnded) {
+        session.bridge?.cancelActiveBatch('Antigravity turn cancelled before prompt start');
+        return { keepSession: false };
+      }
+      const promptBlocks = buildAgyPromptBlocks(
+        builtPrompt,
+        mode === 'cold' ? systemPrompt : undefined,
+      );
 
-      session.startPrompt(promptText, timeoutMs);
+      session.startPrompt(promptBlocks, timeoutMs);
     }
 
     const batchRace = batchPromise
@@ -1397,7 +1477,7 @@ export async function runAgyStreamTurn(
 
   const sessionManager = turnContext?.sessionManager;
   if (!sessionManager) {
-    await runAgyEphemeralTurn(options, binPath, envCheck.env, timeoutMs, emitter);
+    await runAgyEphemeralTurn(options, binPath, envCheck.env, timeoutMs, emitter, turnContext);
     return;
   }
 
@@ -1447,9 +1527,9 @@ export async function runAgyStreamTurn(
               return { keepSession: false };
             }
           }
-          return runTurnOnPersistentSession(ctx, options, timeoutMs, emitter);
+          return runTurnOnPersistentSession(ctx, options, timeoutMs, emitter, turnContext);
         },
-        runEphemeral: () => runAgyEphemeralTurn(options, binPath, envCheck.env, timeoutMs, emitter),
+        runEphemeral: () => runAgyEphemeralTurn(options, binPath, envCheck.env, timeoutMs, emitter, turnContext),
       });
     } catch (err) {
       if (!emitter.hasEnded) {
@@ -1476,14 +1556,17 @@ async function runAgyEphemeralTurn(
   envOverride: Record<string, string>,
   timeoutMs: number,
   emitter: StreamChunkChannel,
+  turnContext?: DriverTurnContext,
 ): Promise<void> {
   if (options.signal?.aborted) {
     emitter.finishAborted('Request aborted before starting Antigravity turn');
     return;
   }
 
-  const serialized = serializeGenerateOptions(options);
-  const bridge = serialized.hasTools ? new BridgeToolServer(options.tools!) : undefined;
+  const { systemPrompt, nonSystemMessages, hasTools } = extractSystemAndMessages(options, {
+    includeToolBridgeDirective: true,
+  });
+  const bridge = hasTools ? new BridgeToolServer(options.tools!) : undefined;
   const command = resolveAgyCommand(binPath);
   const stopFilter = createStopSequenceFilter(options.stop);
 
@@ -1647,9 +1730,15 @@ async function runAgyEphemeralTurn(
 
     await applyAgyModelAndEffort(rpc, sessionRes, sessionId, options.model, options.reasoningEffort);
 
-    const combinedPrompt = serialized.systemPrompt
-      ? `[System Instructions]\n${serialized.systemPrompt}\n\n[Conversation]\n${serialized.userPrompt}`
-      : serialized.userPrompt;
+    const builtPrompt = await buildMultimodalTurnInput(nonSystemMessages, {
+      isContinuation: false,
+      attachments: turnContext?.attachments,
+      signal: options.signal,
+    });
+    if (options.signal?.aborted || emitter.hasEnded) {
+      return;
+    }
+    const promptBlocks = buildAgyPromptBlocks(builtPrompt, systemPrompt);
 
     const abortRace = new Promise<void>((resolveAbort) => {
       if (abortController.signal.aborted) {
@@ -1673,7 +1762,7 @@ async function runAgyEphemeralTurn(
       'session/prompt',
       {
         sessionId,
-        prompt: [{ type: 'text', text: combinedPrompt }],
+        prompt: promptBlocks,
       },
       timeoutMs,
     );

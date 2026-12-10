@@ -1,20 +1,28 @@
 import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { BridgeToolServer, type CapturedToolCall } from '../bridge/mcp-tool-bridge.js';
 import { execCliFile, spawnCli } from '../cli/cli-spawn.js';
 import { LineRpcChannel, TailRingBuffer, type JsonRpcMessage } from '../cli/line-rpc.js';
 import type { DiscoveredCliModel, DiscoveredReasoningEffort } from '../shared/types.js';
-import { classifyCliFailureCode, type GenerateOptions, type ImageBlock, type RequestMessage, type ToolSchema } from './dsh-llm-types.js';
+import {
+  classifyCliFailureCode,
+  type AttachmentStoreLike,
+  type GenerateOptions,
+  type RequestMessage,
+  type ToolSchema,
+} from './dsh-llm-types.js';
 import { asRecord, extractFirstLine, pickPositiveInt, pickStr, terminateChildProcess, type CliProbeResult, type DriverTurnContext } from './driver-types.js';
+import {
+  buildMultimodalTurnInput,
+  resolveImageBlocks,
+  type BuiltMultimodalTurnInput,
+} from './image-loader.js';
 import {
   computeStableHash,
   computeToolsFingerprint,
   createStopSequenceFilter,
   extractSystemAndMessages,
-  serializeGenerateOptions,
-  serializeMessagesDelta,
 } from './prompt-serializer.js';
 import { CliSessionManager, type ManagedCliSession, type SessionTurnOutcome } from './session-manager.js';
 import type { StreamChunkChannel } from './stream-emitter.js';
@@ -94,6 +102,7 @@ export async function probeCodexCli(binPath?: string): Promise<CliProbeResult> {
         installed: true,
         ...(version ? { version } : {}),
         executable,
+        supportsImageInput: true,
         models,
       };
     }
@@ -101,6 +110,7 @@ export async function probeCodexCli(binPath?: string): Promise<CliProbeResult> {
       installed: true,
       ...(version ? { version } : {}),
       executable,
+      supportsImageInput: true,
       error: 'codex app-server model/list 未返回模型，已使用默认列表。',
       models: [...FALLBACK_CODEX_MODELS],
     };
@@ -109,6 +119,7 @@ export async function probeCodexCli(binPath?: string): Promise<CliProbeResult> {
       installed: true,
       ...(version ? { version } : {}),
       executable,
+      supportsImageInput: true,
       error: `实时探测 Codex 模型列表失败，已回退默认列表：${err instanceof Error ? err.message : String(err)}`,
       models: [...FALLBACK_CODEX_MODELS],
     };
@@ -211,7 +222,25 @@ const CODEX_APP_SERVER_ARGS = [
 
 const DYNAMIC_TOOL_COALESCE_MS = 25;
 const DYNAMIC_TOOL_MAX_COALESCE_MS = 100;
-const MAX_TOOL_RESULT_IMAGE_BYTES = 10 * 1024 * 1024;
+
+export type CodexTurnInputItem =
+  | { readonly type: 'text'; readonly text: string }
+  | { readonly type: 'image'; readonly url: string };
+
+function toCodexTurnInput(built: BuiltMultimodalTurnInput): CodexTurnInputItem[] {
+  if (built.parts.length === 0) {
+    return [{ type: 'text', text: built.fallbackText }];
+  }
+  return built.parts.map((part): CodexTurnInputItem => {
+    if (part.type === 'text') {
+      return { type: 'text', text: part.text };
+    }
+    return {
+      type: 'image',
+      url: `data:${part.image.mediaType};base64,${part.image.base64}`,
+    };
+  });
+}
 
 function serializeDynamicToolArguments(raw: unknown): string {
   if (typeof raw === 'string') {
@@ -226,36 +255,6 @@ function serializeDynamicToolArguments(raw: unknown): string {
   } catch {
     return '{}';
   }
-}
-
-function inferImageMediaType(filePath: string): string {
-  const lower = filePath.toLowerCase();
-  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
-  if (lower.endsWith('.webp')) return 'image/webp';
-  if (lower.endsWith('.gif')) return 'image/gif';
-  return 'image/png';
-}
-
-async function resolveToolResultImages(images: readonly ImageBlock[]): Promise<ResolvedImageData[]> {
-  if (images.length === 0) return [];
-  const resolved: ResolvedImageData[] = [];
-  for (const img of images) {
-    if (img.offloaded) continue;
-    const filePath = img.attachment?.path || img.attachment?.filePath;
-    if (!filePath) continue;
-    try {
-      const buf = await readFile(filePath);
-      if (buf.byteLength === 0 || buf.byteLength > MAX_TOOL_RESULT_IMAGE_BYTES) continue;
-      const mediaType = img.attachment?.mediaType || img.attachment?.mimeType || inferImageMediaType(filePath);
-      resolved.push({
-        base64: buf.toString('base64'),
-        mediaType,
-      });
-    } catch {
-      // Skip unreadable attachment gracefully; text content (or fallback) still returns
-    }
-  }
-  return resolved;
 }
 
 interface PendingDynamicToolCall {
@@ -339,7 +338,8 @@ export interface CreateCodexSessionParams {
 
 export interface CodexRunTurnParams {
   readonly options: GenerateOptions;
-  readonly promptText: string;
+  readonly promptText?: string;
+  readonly input?: readonly CodexTurnInputItem[];
   readonly timeoutMs: number;
   readonly emitter: StreamChunkChannel;
 }
@@ -347,6 +347,7 @@ export interface CodexRunTurnParams {
 export interface CodexResumeToolTurnParams {
   readonly options: GenerateOptions;
   readonly toolMessages: readonly RequestMessage[];
+  readonly attachments?: AttachmentStoreLike;
   readonly timeoutMs: number;
   readonly emitter: StreamChunkChannel;
 }
@@ -814,7 +815,7 @@ export class CodexPersistentSession implements ManagedCliSession {
   }
 
   async runTurn(params: CodexRunTurnParams): Promise<SessionTurnOutcome> {
-    const { options, promptText, timeoutMs, emitter } = params;
+    const { options, promptText, input, timeoutMs, emitter } = params;
     if (options.signal?.aborted) {
       emitter.finishAborted('Request aborted before starting Codex turn');
       return { keepSession: false };
@@ -824,17 +825,22 @@ export class CodexPersistentSession implements ManagedCliSession {
       return { keepSession: false };
     }
 
+    const turnInput: readonly CodexTurnInputItem[] =
+      input && input.length > 0
+        ? input
+        : [{ type: 'text', text: promptText ?? '' }];
+
     return this.executeActiveTurn({
       kind: 'start',
       options,
-      promptText,
+      turnInput,
       timeoutMs,
       emitter,
     });
   }
 
   async resumeToolTurn(params: CodexResumeToolTurnParams): Promise<SessionTurnOutcome> {
-    const { options, toolMessages, timeoutMs, emitter } = params;
+    const { options, toolMessages, attachments, timeoutMs, emitter } = params;
     if (options.signal?.aborted) {
       this.awaitingToolResults = false;
       emitter.finishAborted('Request aborted before resuming Codex tool turn');
@@ -886,7 +892,23 @@ export class CodexPersistentSession implements ManagedCliSession {
         return { keepSession: false };
       }
       seenCallIds.add(parsed.callId);
-      const resolvedImages = await resolveToolResultImages(parsed.images);
+      let resolvedImages: ResolvedImageData[];
+      try {
+        resolvedImages = await resolveImageBlocks(parsed.images, {
+          attachments,
+          signal: options.signal,
+        });
+      } catch (err) {
+        this.awaitingToolResults = false;
+        if (options.signal?.aborted) {
+          emitter.finishAborted('Request aborted while preparing Codex tool results');
+        } else {
+          const msg = err instanceof Error ? err.message : String(err);
+          const classified = classifyCliFailureCode(msg);
+          emitter.finishError(classified.code, classified.message);
+        }
+        return { keepSession: false };
+      }
       preparedReplies.push({
         callId: parsed.callId,
         rpcId: pending.rpcId,
@@ -932,7 +954,7 @@ export class CodexPersistentSession implements ManagedCliSession {
       | {
           readonly kind: 'start';
           readonly options: GenerateOptions;
-          readonly promptText: string;
+          readonly turnInput: readonly CodexTurnInputItem[];
           readonly timeoutMs: number;
           readonly emitter: StreamChunkChannel;
         }
@@ -1172,7 +1194,7 @@ export class CodexPersistentSession implements ManagedCliSession {
           'turn/start',
           {
             threadId: this.remoteSessionId,
-            input: [{ type: 'text', text: phase.promptText }],
+            input: phase.turnInput,
             ...(options.reasoningEffort ? { effort: options.reasoningEffort } : {}),
           },
           turnStartTimeoutMs,
@@ -1293,23 +1315,34 @@ async function runCodexEphemeralTurn(
   binPath: string | undefined,
   timeoutMs: number,
   emitter: StreamChunkChannel,
+  turnContext?: DriverTurnContext,
 ): Promise<void> {
   if (options.signal?.aborted) {
     emitter.finishAborted('Request aborted before starting Codex turn');
     return;
   }
 
-  const serialized = serializeGenerateOptions(options);
+  const extracted = extractSystemAndMessages(options, { includeToolBridgeDirective: true });
   let session: CodexPersistentSession | undefined;
   try {
+    const built = await buildMultimodalTurnInput(extracted.nonSystemMessages, {
+      isContinuation: false,
+      attachments: turnContext?.attachments,
+      signal: options.signal,
+    });
+    if (options.signal?.aborted) {
+      emitter.finishAborted('Codex request aborted');
+      return;
+    }
+
     session = await CodexPersistentSession.create({
       providerId: options.provider,
       sessionId: options.sessionId?.trim() || 'ephemeral',
       sessionSignature: 'ephemeral',
       binPath,
       model: options.model,
-      systemPrompt: serialized.systemPrompt,
-      tools: serialized.hasTools ? options.tools : undefined,
+      systemPrompt: extracted.systemPrompt,
+      tools: extracted.hasTools ? options.tools : undefined,
       toolMode: 'bridge',
       reasoningEffort: options.reasoningEffort,
       includeThreadReasoningEffort: true,
@@ -1318,7 +1351,7 @@ async function runCodexEphemeralTurn(
     });
     await session.runTurn({
       options,
-      promptText: serialized.userPrompt,
+      input: toCodexTurnInput(built),
       timeoutMs,
       emitter,
     });
@@ -1351,7 +1384,7 @@ export async function runCodexStreamTurn(
 
   const sessionManager = turnContext?.sessionManager;
   if (!sessionManager) {
-    await runCodexEphemeralTurn(options, binPath, timeoutMs, emitter);
+    await runCodexEphemeralTurn(options, binPath, timeoutMs, emitter, turnContext);
     return;
   }
 
@@ -1364,7 +1397,7 @@ export async function runCodexStreamTurn(
         throw new Error('Isolated Codex turn should not create a persistent session');
       },
       runTurn: async () => ({ keepSession: false }),
-      runEphemeral: () => runCodexEphemeralTurn(options, binPath, timeoutMs, emitter),
+      runEphemeral: () => runCodexEphemeralTurn(options, binPath, timeoutMs, emitter, turnContext),
     });
     return;
   }
@@ -1402,21 +1435,24 @@ export async function runCodexStreamTurn(
           return session.resumeToolTurn({
             options,
             toolMessages,
+            attachments: turnContext?.attachments,
             timeoutMs,
             emitter,
           });
         }
-        const promptText = serializeMessagesDelta(deltaMessages, {
+        const built = await buildMultimodalTurnInput(deltaMessages, {
           isContinuation: mode !== 'cold',
+          attachments: turnContext?.attachments,
+          signal: options.signal,
         });
         return session.runTurn({
           options,
-          promptText,
+          input: toCodexTurnInput(built),
           timeoutMs,
           emitter,
         });
       },
-      runEphemeral: () => runCodexEphemeralTurn(options, binPath, timeoutMs, emitter),
+      runEphemeral: () => runCodexEphemeralTurn(options, binPath, timeoutMs, emitter, turnContext),
     });
   } catch (err) {
     if (!emitter.hasEnded) {
@@ -1447,6 +1483,26 @@ export function parseCodexModelList(items: readonly unknown[]): DiscoveredCliMod
     const isDefault = Boolean(rec.isDefault);
     const defaultReasoningEffort = pickStr(rec.defaultReasoningEffort);
     const contextWindow = pickPositiveInt(rec.contextWindow, rec.maxContextTokens, rec.context_window);
+
+    const rawModalities = Array.isArray(rec.inputModalities)
+      ? rec.inputModalities
+      : Array.isArray(rec.input_modalities)
+        ? rec.input_modalities
+        : undefined;
+    let inputModalities: ('text' | 'image')[] | undefined;
+    if (rawModalities) {
+      const parsedModalities: ('text' | 'image')[] = [];
+      for (const entry of rawModalities) {
+        if (typeof entry !== 'string') continue;
+        const normalized = entry.trim().toLowerCase();
+        if ((normalized === 'text' || normalized === 'image') && !parsedModalities.includes(normalized)) {
+          parsedModalities.push(normalized);
+        }
+      }
+      if (parsedModalities.length > 0) {
+        inputModalities = parsedModalities;
+      }
+    }
 
     const effortsRaw = Array.isArray(rec.supportedReasoningEfforts)
       ? rec.supportedReasoningEfforts
@@ -1483,6 +1539,7 @@ export function parseCodexModelList(items: readonly unknown[]): DiscoveredCliMod
       ...(description ? { description } : {}),
       ...(isDefault ? { isDefault: true } : {}),
       ...(contextWindow !== undefined ? { contextWindow } : {}),
+      ...(inputModalities ? { inputModalities } : {}),
       ...(reasoningEffortOptions.length > 0
         ? {
             reasoningEfforts: reasoningEffortOptions.map((o) => o.id),

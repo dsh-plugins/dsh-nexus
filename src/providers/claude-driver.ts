@@ -1,8 +1,6 @@
 import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { extname } from 'node:path';
 import { createInterface, type Interface } from 'node:readline';
 import {
   BridgeToolServer,
@@ -15,26 +13,28 @@ import { TailRingBuffer } from '../cli/line-rpc.js';
 import type { DiscoveredCliModel } from '../shared/types.js';
 import {
   classifyCliFailureCode,
+  type AttachmentStoreLike,
   type GenerateOptions,
-  type ImageBlock,
   type RequestMessage,
   type ToolSchema,
 } from './dsh-llm-types.js';
 import { asRecord, extractFirstLine, pickPositiveInt, pickStr, terminateChildProcess, type CliProbeResult, type DriverTurnContext } from './driver-types.js';
 import {
+  buildMultimodalTurnInput,
+  resolveImageBlocks,
+  type BuiltMultimodalTurnInput,
+} from './image-loader.js';
+import {
   computeStableHash,
   computeToolsFingerprint,
   createStopSequenceFilter,
   extractSystemAndMessages,
-  serializeGenerateOptions,
-  serializeMessagesDelta,
 } from './prompt-serializer.js';
 import { CliSessionManager, type ManagedCliSession, type SessionTurnOutcome } from './session-manager.js';
 import type { StreamChunkChannel } from './stream-emitter.js';
 import {
   parseToolResultMessage,
   toMcpToolResultPayload,
-  type ResolvedImageData,
 } from './tool-result-format.js';
 
 export const CLAUDE_BUILTIN_TOOLS_BLOCKLIST = [
@@ -121,6 +121,7 @@ export async function probeClaudeCli(binPath?: string): Promise<CliProbeResult> 
     if (parsed.models.length > 0) {
       return {
         installed: true,
+        supportsImageInput: true,
         ...(version ? { version } : {}),
         executable,
         models: parsed.models,
@@ -128,6 +129,7 @@ export async function probeClaudeCli(binPath?: string): Promise<CliProbeResult> 
     }
     return {
       installed: true,
+      supportsImageInput: true,
       ...(version ? { version } : {}),
       executable,
       error: 'Claude Code CLI initialize 未返回可用模型，已使用默认列表。',
@@ -136,6 +138,7 @@ export async function probeClaudeCli(binPath?: string): Promise<CliProbeResult> 
   } catch (err) {
     return {
       installed: true,
+      supportsImageInput: true,
       ...(version ? { version } : {}),
       executable,
       error: `实时探测 Claude 模型列表失败，已回退默认列表：${err instanceof Error ? err.message : String(err)}`,
@@ -245,11 +248,25 @@ interface PendingControlRequest {
 
 interface ActiveClaudeTurn {
   readonly handleMessage: (msg: Record<string, unknown>) => void;
+  readonly onClaudeRateLimit?: (event: Record<string, unknown>) => void;
   readonly onBridgeToolCalls: (calls: readonly CapturedToolCall[]) => void;
   readonly onBridgeDisconnect: (detail: string) => void;
   readonly onProcessFailure: (detail: string) => void;
   readonly onDisposed: () => void;
 }
+
+export type ClaudeUserContentBlock =
+  | { readonly type: 'text'; readonly text: string }
+  | {
+      readonly type: 'image';
+      readonly source: {
+        readonly type: 'base64';
+        readonly media_type: string;
+        readonly data: string;
+      };
+    };
+
+export type ClaudeUserContent = string | readonly ClaudeUserContentBlock[];
 
 export interface ClaudeSessionInitOptions {
   readonly providerId: string;
@@ -265,10 +282,11 @@ export interface ClaudeSessionInitOptions {
 
 export interface ClaudeTurnExecutionParams {
   readonly options: GenerateOptions;
-  readonly userPrompt: string;
+  readonly userPrompt: ClaudeUserContent;
   readonly isContinuation: boolean;
   readonly timeoutMs: number;
   readonly emitter: StreamChunkChannel;
+  readonly onClaudeRateLimit?: (event: Record<string, unknown>) => void;
 }
 
 export interface ClaudeToolResumeParams {
@@ -276,6 +294,8 @@ export interface ClaudeToolResumeParams {
   readonly toolMessages: readonly RequestMessage[];
   readonly timeoutMs: number;
   readonly emitter: StreamChunkChannel;
+  readonly attachments?: AttachmentStoreLike;
+  readonly onClaudeRateLimit?: (event: Record<string, unknown>) => void;
 }
 
 export function computeClaudeSessionSignature(params: {
@@ -317,43 +337,23 @@ function handleTurnStartupError(
   emitter.finishError(classified.code, classified.message);
 }
 
-function inferImageMediaType(filePath: string, declared?: string): string {
-  const clean = declared?.trim();
-  if (clean && clean.includes('/')) {
-    return clean;
+function toClaudeUserContent(built: BuiltMultimodalTurnInput): ClaudeUserContent {
+  if (!built.hasImages) {
+    return built.fallbackText;
   }
-  switch (extname(filePath).toLowerCase()) {
-    case '.jpg':
-    case '.jpeg':
-      return 'image/jpeg';
-    case '.gif':
-      return 'image/gif';
-    case '.webp':
-      return 'image/webp';
-    case '.bmp':
-      return 'image/bmp';
-    default:
-      return 'image/png';
-  }
-}
-
-async function resolveToolResultImages(images: readonly ImageBlock[]): Promise<ResolvedImageData[]> {
-  if (images.length === 0) return [];
-  const resolved: ResolvedImageData[] = [];
-  for (const img of images) {
-    if (img.offloaded) continue;
-    const filePath = img.attachment?.path || img.attachment?.filePath;
-    if (!filePath) continue;
-    try {
-      const buf = await readFile(filePath);
-      if (buf.length === 0) continue;
-      const mediaType = inferImageMediaType(filePath, img.attachment?.mediaType || img.attachment?.mimeType);
-      resolved.push({ base64: buf.toString('base64'), mediaType });
-    } catch {
-      // Ignore unreadable image attachments and fall back to text content
+  return built.parts.map((part): ClaudeUserContentBlock => {
+    if (part.type === 'text') {
+      return { type: 'text', text: part.text };
     }
-  }
-  return resolved;
+    return {
+      type: 'image',
+      source: {
+        type: 'base64',
+        media_type: part.image.mediaType,
+        data: part.image.base64,
+      },
+    };
+  });
 }
 
 const DEFERRED_BATCH_COALESCE_MS = 120;
@@ -575,7 +575,7 @@ export class ClaudePersistentSession implements ManagedCliSession {
   }
 
   async executeTurn(params: ClaudeTurnExecutionParams): Promise<SessionTurnOutcome> {
-    const { options, userPrompt, isContinuation, timeoutMs, emitter } = params;
+    const { options, userPrompt, isContinuation, timeoutMs, emitter, onClaudeRateLimit } = params;
 
     if (options.signal?.aborted) {
       emitter.finishAborted('Request aborted before starting Claude turn');
@@ -600,6 +600,7 @@ export class ClaudePersistentSession implements ManagedCliSession {
       options,
       timeoutMs,
       emitter,
+      onClaudeRateLimit,
       trigger: () => {
         const wrote = this.writeJsonLine({
           type: 'user',
@@ -618,7 +619,7 @@ export class ClaudePersistentSession implements ManagedCliSession {
   }
 
   async resumeToolTurn(params: ClaudeToolResumeParams): Promise<SessionTurnOutcome> {
-    const { options, toolMessages, timeoutMs, emitter } = params;
+    const { options, toolMessages, timeoutMs, emitter, attachments, onClaudeRateLimit } = params;
 
     if (options.signal?.aborted) {
       this.clearSuspendState();
@@ -686,12 +687,31 @@ export class ClaudePersistentSession implements ManagedCliSession {
     }
 
     const resolvedEntries: Array<{ callId: string; payload: McpToolCallResultPayload }> = [];
-    for (const parsed of parsedResults) {
-      const images = await resolveToolResultImages(parsed.images);
-      resolvedEntries.push({
-        callId: parsed.callId,
-        payload: toMcpToolResultPayload(parsed, images),
-      });
+    try {
+      for (const parsed of parsedResults) {
+        const images = await resolveImageBlocks(parsed.images, {
+          attachments,
+          signal: options.signal,
+        });
+        resolvedEntries.push({
+          callId: parsed.callId,
+          payload: toMcpToolResultPayload(parsed, images),
+        });
+      }
+    } catch (err) {
+      this.clearSuspendState();
+      this.bridge.rejectAllPendingCalls('Failed while preparing Claude tool results');
+      if (options.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        this.sendBestEffortInterrupt();
+        emitter.finishAborted(
+          err instanceof Error && err.message ? err.message : 'Request aborted while preparing Claude tool results',
+        );
+        return { keepSession: false };
+      }
+      const detail = err instanceof Error ? err.message : String(err);
+      const classified = classifyCliFailureCode(detail);
+      emitter.finishError(classified.code, classified.message);
+      return { keepSession: false };
     }
 
     if (options.signal?.aborted) {
@@ -715,6 +735,7 @@ export class ClaudePersistentSession implements ManagedCliSession {
       options,
       timeoutMs,
       emitter,
+      onClaudeRateLimit,
       trigger: () => {
         for (const entry of resolvedEntries) {
           const delivered = this.bridge!.resolveToolCall(entry.callId, entry.payload);
@@ -736,9 +757,10 @@ export class ClaudePersistentSession implements ManagedCliSession {
     readonly options: GenerateOptions;
     readonly timeoutMs: number;
     readonly emitter: StreamChunkChannel;
+    readonly onClaudeRateLimit?: (event: Record<string, unknown>) => void;
     readonly trigger: () => boolean;
   }): Promise<SessionTurnOutcome> {
-    const { options, timeoutMs, emitter, trigger } = params;
+    const { options, timeoutMs, emitter, onClaudeRateLimit, trigger } = params;
 
     const stopFilter = createStopSequenceFilter(options.stop);
     const expectedBatchCallIds = new Set<string>();
@@ -784,6 +806,7 @@ export class ClaudePersistentSession implements ManagedCliSession {
     timeoutTimer.unref?.();
 
     const turn: ActiveClaudeTurn = {
+      onClaudeRateLimit,
       onBridgeToolCalls: (calls) => {
         if (settled || emitter.hasEnded || calls.length === 0) return;
 
@@ -1257,6 +1280,15 @@ export class ClaudePersistentSession implements ManagedCliSession {
       this._remoteSessionId = incomingSessionId;
     }
 
+    if (msg.type === 'rate_limit_event') {
+      try {
+        this.activeTurn?.onClaudeRateLimit?.(msg);
+      } catch {
+        // Ignore rate limit observer errors so they never affect the active turn
+      }
+      return;
+    }
+
     if (this.activeTurn) {
       this.activeTurn.handleMessage(msg);
       return;
@@ -1291,7 +1323,9 @@ export async function runClaudeStreamTurn(
   const sessionManager = turnContext?.sessionManager;
 
   const runEphemeral = async (): Promise<void> => {
-    const serialized = serializeGenerateOptions(options);
+    const extractedEphemeral = extractSystemAndMessages(options, {
+      includeToolBridgeDirective: true,
+    });
     const session = new ClaudePersistentSession({
       providerId: options.provider,
       sessionId: options.sessionId?.trim() || '',
@@ -1299,18 +1333,24 @@ export async function runClaudeStreamTurn(
       command,
       model: options.model,
       reasoningEffort: options.reasoningEffort,
-      systemPrompt: serialized.systemPrompt,
-      tools: serialized.hasTools ? options.tools : undefined,
+      systemPrompt: extractedEphemeral.systemPrompt,
+      tools: extractedEphemeral.hasTools ? options.tools : undefined,
       toolBridgeMode: 'handoff',
     });
     try {
+      const built = await buildMultimodalTurnInput(extractedEphemeral.nonSystemMessages, {
+        isContinuation: false,
+        attachments: turnContext?.attachments,
+        signal: options.signal,
+      });
       await session.start(options.signal, initTimeoutMs);
       await session.executeTurn({
         options,
-        userPrompt: serialized.userPrompt,
+        userPrompt: toClaudeUserContent(built),
         isContinuation: false,
         timeoutMs,
         emitter,
+        onClaudeRateLimit: turnContext?.onClaudeRateLimit,
       });
     } catch (err) {
       handleTurnStartupError(err, options.signal, emitter);
@@ -1368,16 +1408,23 @@ export async function runClaudeStreamTurn(
             toolMessages,
             timeoutMs,
             emitter,
+            attachments: turnContext?.attachments,
+            onClaudeRateLimit: turnContext?.onClaudeRateLimit,
           });
         }
         const isContinuation = mode !== 'cold';
-        const userPrompt = serializeMessagesDelta(deltaMessages, { isContinuation });
+        const built = await buildMultimodalTurnInput(deltaMessages, {
+          isContinuation,
+          attachments: turnContext?.attachments,
+          signal: options.signal,
+        });
         return session.executeTurn({
           options,
-          userPrompt,
+          userPrompt: toClaudeUserContent(built),
           isContinuation,
           timeoutMs,
           emitter,
+          onClaudeRateLimit: turnContext?.onClaudeRateLimit,
         });
       },
       runEphemeral,
