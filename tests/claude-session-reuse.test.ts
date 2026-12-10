@@ -75,6 +75,26 @@ const remoteSessionId = 'claude_sess_' + pid;
 let initCount = 0;
 let turnIndex = 0;
 
+function parseMcpBridgeConfig(argv) {
+  const idx = argv.indexOf('--mcp-config');
+  if (idx === -1 || !argv[idx + 1]) return null;
+  try {
+    const parsed = JSON.parse(argv[idx + 1]);
+    const srv = parsed?.mcpServers?.dsh_bridge;
+    if (!srv?.url) return null;
+    const auth = srv.headers?.Authorization || '';
+    return {
+      url: srv.url,
+      token: auth.replace(/^Bearer\\s+/i, ''),
+    };
+  } catch {
+    return null;
+  }
+}
+
+const mcpBridge = parseMcpBridgeConfig(process.argv.slice(2));
+const pendingCanUseTool = new Map();
+
 function log(event) {
   appendFileSync(logPath, JSON.stringify({ pid, ...event }) + '\\n', 'utf8');
 }
@@ -120,6 +140,16 @@ rl.on('line', (line) => {
       });
       return;
     }
+  }
+
+  if (msg.type === 'control_response') {
+    const reqId = msg.response?.request_id;
+    const resolver = reqId ? pendingCanUseTool.get(reqId) : undefined;
+    if (resolver) {
+      pendingCanUseTool.delete(reqId);
+      resolver(msg.response?.response);
+    }
+    return;
   }
 
   if (msg.type === 'user') {
@@ -186,6 +216,46 @@ rl.on('line', (line) => {
           ],
         },
       });
+      if (mcpBridge) {
+        const permReqId = 'perm_' + turnIndex;
+        const permPromise = new Promise((resolve) => {
+          pendingCanUseTool.set(permReqId, resolve);
+        });
+        send({
+          type: 'control_request',
+          request_id: permReqId,
+          request: {
+            subtype: 'can_use_tool',
+            tool_name: 'mcp__dsh_bridge__lookup',
+            tool_use_id: 'toolu_p1_1',
+            input: { key: 'alpha' },
+          },
+        });
+        void permPromise.then(async (decision) => {
+          if (decision?.behavior !== 'allow') return;
+          try {
+            await fetch(mcpBridge.url, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: 'Bearer ' + mcpBridge.token,
+              },
+              body: JSON.stringify({
+                jsonrpc: '2.0',
+                id: 1,
+                method: 'tools/call',
+                params: {
+                  name: 'lookup',
+                  arguments: { key: 'alpha' },
+                  _meta: { 'claudecode/toolUseId': 'toolu_p1_1' },
+                },
+              }),
+            });
+          } catch {
+            // ignore abort/close errors on dispose
+          }
+        });
+      }
       return;
     }
 
@@ -623,7 +693,7 @@ test('Claude session disposes dirty processes on abort, error, stop sequence, an
     assert.deepEqual(stopChunks.at(-1), { type: 'finish', reason: { kind: 'stop' } });
     assert.equal(manager.getStats().activeSessions, 0, 'stop-sequence truncated session must be disposed');
 
-    // 5. Tool handoff (P1) evicts session cleanly
+    // 5. P2 deferred tool call keeps hot session alive awaiting tool results, and invalidation disposes it cleanly
     const toolChunks = await runTurn(
       claudeScript,
       {
@@ -636,7 +706,13 @@ test('Claude session disposes dirty processes on abort, error, stop sequence, an
       manager,
     );
     assert.deepEqual(toolChunks.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } });
-    assert.equal(manager.getStats().activeSessions, 0, 'P1 tool handoff session must be disposed');
+    assert.equal(
+      manager.getStats().activeSessions,
+      1,
+      'P2 deferred tool call must keep hot session suspended awaiting real tool results',
+    );
+    await manager.invalidateSession('claude-cli', 'sess-dirty-1');
+    assert.equal(manager.getStats().activeSessions, 0, 'invalidating suspended tool session must dispose it cleanly');
 
     const events = await readEventLog(logPath);
     const spawns = events.filter((e) => e.type === 'spawn');

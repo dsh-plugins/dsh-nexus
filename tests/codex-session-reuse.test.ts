@@ -76,6 +76,7 @@ let activeThreadId = '';
 let pendingInterruptTurnId = '';
 let bridgeUrl = '';
 let bridgeToken = '';
+let hasDynamicTools = false;
 let rememberedSecret = '';
 
 function logEvent(entry) {
@@ -110,6 +111,7 @@ rl.on('line', async (line) => {
       bridgeUrl = bridge.url;
       bridgeToken = (bridge.http_headers?.Authorization || '').replace(/^Bearer\\s+/i, '');
     }
+    hasDynamicTools = Array.isArray(msg.params?.dynamicTools) && msg.params.dynamicTools.length > 0;
     logEvent({
       method: 'thread/start',
       threadId: activeThreadId,
@@ -174,6 +176,23 @@ rl.on('line', async (line) => {
         jsonrpc: '2.0',
         method: 'turn/completed',
         params: { threadId, turn: { id: turnId, status: 'completed' } },
+      });
+      return;
+    }
+
+    if (text.includes('[TRIGGER_TOOL_CALL]') && hasDynamicTools) {
+      send({
+        jsonrpc: '2.0',
+        id: 77,
+        method: 'item/tool/call',
+        params: {
+          threadId,
+          turnId,
+          callId: 'call_inspect_1',
+          namespace: null,
+          tool: 'inspect_state',
+          arguments: { key: 'alpha' },
+        },
       });
       return;
     }
@@ -571,7 +590,7 @@ test('Codex persistent session disposes dirty sessions after abort, error, stop 
     assert.equal(sessionManager.getStats().activeSessions, 0, 'stop-sequence turn must drop hot session');
     assert.equal(await waitForProcessExit(pidStop), true, 'stop-sequence process must be killed');
 
-    // 5) Tool handoff via BridgeToolServer -> must emit tool-calls and drop session in P1
+    // 5) Native dynamic tool call -> emits tool-calls and keeps session suspended awaiting tool-resume in P2
     const chTool = new StreamChunkChannel();
     await runCodexStreamTurn(
       {
@@ -589,10 +608,10 @@ test('Codex persistent session disposes dirty sessions after abort, error, stop 
     const chunksTool = await drainChannel(chTool);
     assert.deepEqual(chunksTool.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } });
     const pidTool = (await readEventLog(logFile)).filter((e) => e.method === 'turn/start').at(-1)!.pid;
-    assert.equal(sessionManager.getStats().activeSessions, 0, 'tool handoff turn must drop hot session in P1');
-    assert.equal(await waitForProcessExit(pidTool), true, 'tool handoff process must be killed');
+    assert.equal(sessionManager.getStats().activeSessions, 1, 'native tool call must keep session suspended in P2');
+    assert.equal(isProcessAlive(pidTool), true, 'suspended tool session process must stay alive');
 
-    // 6) Recovery turn works cleanly on a fresh process
+    // 6) Recovery turn with rewritten history/signature disposes suspended session and works cleanly on a fresh process
     const chRecovered = new StreamChunkChannel();
     await runCodexStreamTurn(
       {
@@ -610,6 +629,8 @@ test('Codex persistent session disposes dirty sessions after abort, error, stop 
     assert.deepEqual(chunksRecovered.at(-1), { type: 'finish', reason: { kind: 'stop' } });
     assert.match(collectText(chunksRecovered), /reply:Recovered ok/);
     const pidRecovered = (await readEventLog(logFile)).filter((e) => e.method === 'turn/start').at(-1)!.pid;
+    assert.notEqual(pidRecovered, pidTool);
+    assert.equal(await waitForProcessExit(pidTool), true, 'abandoned suspended tool process must be killed on rebuild');
     assert.equal(sessionManager.getStats().activeSessions, 1);
     assert.equal(isProcessAlive(pidRecovered), true);
 

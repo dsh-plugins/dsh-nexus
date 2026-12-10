@@ -781,7 +781,7 @@ test('Agy session destroys dirty sessions on error, abort, stopSequence truncati
     assert.deepEqual(stopChunks.at(-1), { type: 'finish', reason: { kind: 'stop' } });
     assert.equal(sessionManager.getStats().activeSessions, 0);
 
-    // 4. Tool handoff destroys session in P1
+    // 4. Tool call suspends persistent session in P2 (no session/cancel) until resumed or disposed
     const chTool = new StreamChunkChannel();
     await runAgyStreamTurn(
       {
@@ -799,7 +799,22 @@ test('Agy session destroys dirty sessions on error, abort, stopSequence truncati
     );
     const toolChunks = await drainChannel(chTool);
     assert.deepEqual(toolChunks.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } });
+    assert.equal(sessionManager.getStats().activeSessions, 1);
+
+    const logsBeforeDispose = await readEventLogs(logFile);
+    const toolPromptLog = logsBeforeDispose.find((e) => e.event === 'session/prompt' && (e.prompt ?? '').includes('[TRIGGER_TOOL_HANDOFF]'));
+    assert.ok(toolPromptLog?.sessionId, 'tool prompt session should be logged');
+    assert.equal(
+      logsBeforeDispose.some((e) => e.event === 'session/cancel' && e.sessionId === toolPromptLog.sessionId),
+      false,
+      'P2 deferred tool suspension must not send session/cancel',
+    );
+    const toolSessionDir = logsBeforeDispose.find((e) => e.event === 'session/new' && e.sessionId === toolPromptLog.sessionId)!.cwd!;
+
+    await sessionManager.disposeAll();
     assert.equal(sessionManager.getStats().activeSessions, 0);
+    assert.equal(await waitForProcessExit(toolPromptLog.pid), true);
+    assert.equal(existsSync(toolSessionDir), false);
   } finally {
     await sessionManager.disposeAll();
     await rm(dir, { recursive: true, force: true });

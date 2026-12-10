@@ -1,10 +1,12 @@
 import type { ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { BridgeToolServer, type CapturedToolCall } from '../bridge/mcp-tool-bridge.js';
 import { execCliFile, spawnCli } from '../cli/cli-spawn.js';
 import { LineRpcChannel, TailRingBuffer, type JsonRpcMessage } from '../cli/line-rpc.js';
 import type { DiscoveredCliModel, DiscoveredReasoningEffort } from '../shared/types.js';
-import { classifyCliFailureCode, type GenerateOptions, type ToolSchema } from './dsh-llm-types.js';
+import { classifyCliFailureCode, type GenerateOptions, type ImageBlock, type RequestMessage, type ToolSchema } from './dsh-llm-types.js';
 import { asRecord, extractFirstLine, pickPositiveInt, pickStr, terminateChildProcess, type CliProbeResult, type DriverTurnContext } from './driver-types.js';
 import {
   computeStableHash,
@@ -16,6 +18,13 @@ import {
 } from './prompt-serializer.js';
 import { CliSessionManager, type ManagedCliSession, type SessionTurnOutcome } from './session-manager.js';
 import type { StreamChunkChannel } from './stream-emitter.js';
+import {
+  buildCodexDynamicToolSpecs,
+  parseToolResultMessage,
+  toCodexDynamicToolResponse,
+  type CodexDynamicToolResponse,
+  type ResolvedImageData,
+} from './tool-result-format.js';
 
 export const FALLBACK_CODEX_MODELS: readonly DiscoveredCliModel[] = [
   {
@@ -200,9 +209,71 @@ const CODEX_APP_SERVER_ARGS = [
   'features.multi_agent_v2=false',
 ] as const;
 
+const DYNAMIC_TOOL_COALESCE_MS = 25;
+const DYNAMIC_TOOL_MAX_COALESCE_MS = 100;
+const MAX_TOOL_RESULT_IMAGE_BYTES = 10 * 1024 * 1024;
+
+function serializeDynamicToolArguments(raw: unknown): string {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    return trimmed || '{}';
+  }
+  if (raw === undefined || raw === null) {
+    return '{}';
+  }
+  try {
+    return JSON.stringify(raw);
+  } catch {
+    return '{}';
+  }
+}
+
+function inferImageMediaType(filePath: string): string {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  return 'image/png';
+}
+
+async function resolveToolResultImages(images: readonly ImageBlock[]): Promise<ResolvedImageData[]> {
+  if (images.length === 0) return [];
+  const resolved: ResolvedImageData[] = [];
+  for (const img of images) {
+    if (img.offloaded) continue;
+    const filePath = img.attachment?.path || img.attachment?.filePath;
+    if (!filePath) continue;
+    try {
+      const buf = await readFile(filePath);
+      if (buf.byteLength === 0 || buf.byteLength > MAX_TOOL_RESULT_IMAGE_BYTES) continue;
+      const mediaType = img.attachment?.mediaType || img.attachment?.mimeType || inferImageMediaType(filePath);
+      resolved.push({
+        base64: buf.toString('base64'),
+        mediaType,
+      });
+    } catch {
+      // Skip unreadable attachment gracefully; text content (or fallback) still returns
+    }
+  }
+  return resolved;
+}
+
+interface PendingDynamicToolCall {
+  readonly rpcId: string | number;
+  readonly call: CapturedToolCall;
+  readonly turnId?: string;
+}
+
+interface PreparedDynamicToolReply {
+  readonly callId: string;
+  readonly rpcId: string | number;
+  readonly response: CodexDynamicToolResponse;
+}
+
 interface CodexActiveTurnHandler {
   onNotification(method: string, params: Record<string, unknown>): void;
   onBridgeToolCalls(calls: readonly CapturedToolCall[]): void;
+  onDynamicToolCalls(calls: readonly CapturedToolCall[]): void;
   onProcessError(err: Error): void;
   onProcessExit(code: number | null, signal: NodeJS.Signals | null): void;
 }
@@ -249,6 +320,8 @@ function handleCodexServerRequest(
   rpc.replyError(id, -32601, `Unsupported server request: ${method}`);
 }
 
+export type CodexSessionToolMode = 'bridge' | 'native';
+
 export interface CreateCodexSessionParams {
   readonly providerId: string;
   readonly sessionId: string;
@@ -257,6 +330,7 @@ export interface CreateCodexSessionParams {
   readonly model: string;
   readonly systemPrompt: string;
   readonly tools?: readonly ToolSchema[];
+  readonly toolMode?: CodexSessionToolMode;
   readonly reasoningEffort?: string;
   readonly includeThreadReasoningEffort?: boolean;
   readonly startupTimeoutMs: number;
@@ -266,6 +340,13 @@ export interface CreateCodexSessionParams {
 export interface CodexRunTurnParams {
   readonly options: GenerateOptions;
   readonly promptText: string;
+  readonly timeoutMs: number;
+  readonly emitter: StreamChunkChannel;
+}
+
+export interface CodexResumeToolTurnParams {
+  readonly options: GenerateOptions;
+  readonly toolMessages: readonly RequestMessage[];
   readonly timeoutMs: number;
   readonly emitter: StreamChunkChannel;
 }
@@ -281,7 +362,21 @@ export class CodexPersistentSession implements ManagedCliSession {
   private readonly child: ChildProcess;
   private readonly rpc: LineRpcChannel;
   private readonly bridge: BridgeToolServer | undefined;
+  private readonly toolMode: CodexSessionToolMode;
+  private readonly dynamicToOriginal: ReadonlyMap<string, string>;
   private readonly stderrTail: TailRingBuffer;
+
+  private readonly pendingDynamicCalls = new Map<string, PendingDynamicToolCall>();
+  private readonly queuedDynamicCalls: CapturedToolCall[] = [];
+  private batchCoalesceTimer: NodeJS.Timeout | undefined;
+  private batchFirstArrivalAt = 0;
+
+  private activeTurnId: string | undefined;
+  private interruptSentForTurnId: string | undefined;
+  private pendingInterruptPromise: Promise<unknown> | undefined;
+  private awaitingToolResults = false;
+  private dirty = false;
+  private suspendedFailureReason: string | undefined;
 
   private activeTurnHandler: CodexActiveTurnHandler | undefined;
   private disposed = false;
@@ -297,6 +392,8 @@ export class CodexPersistentSession implements ManagedCliSession {
     child: ChildProcess;
     rpc: LineRpcChannel;
     bridge: BridgeToolServer | undefined;
+    toolMode: CodexSessionToolMode;
+    dynamicToOriginal: ReadonlyMap<string, string>;
     stderrTail: TailRingBuffer;
   }) {
     this.providerId = params.providerId;
@@ -307,18 +404,37 @@ export class CodexPersistentSession implements ManagedCliSession {
     this.child = params.child;
     this.rpc = params.rpc;
     this.bridge = params.bridge;
+    this.toolMode = params.toolMode;
+    this.dynamicToOriginal = params.dynamicToOriginal;
     this.stderrTail = params.stderrTail;
 
     this.child.stdout?.once('close', () => {
       this.rpcClosed = true;
+      if (this.awaitingToolResults && !this.activeTurnHandler) {
+        this.markSuspendedSessionBroken('Codex CLI stdout closed while awaiting tool results');
+      }
     });
     this.child.on('error', (err) => {
       this.exited = true;
-      this.activeTurnHandler?.onProcessError(err);
+      if (this.activeTurnHandler) {
+        this.activeTurnHandler.onProcessError(err);
+      } else if (this.awaitingToolResults) {
+        const tail = this.stderrTail.summary();
+        this.markSuspendedSessionBroken(
+          `Codex CLI process error while awaiting tool results: ${err.message}${tail ? `\n${tail}` : ''}`,
+        );
+      }
     });
     this.child.on('exit', (code, signal) => {
       this.exited = true;
-      this.activeTurnHandler?.onProcessExit(code, signal);
+      if (this.activeTurnHandler) {
+        this.activeTurnHandler.onProcessExit(code, signal);
+      } else if (this.awaitingToolResults) {
+        const tail = this.stderrTail.summary();
+        this.markSuspendedSessionBroken(
+          `Codex CLI exited while awaiting tool results (code=${code ?? 'null'}, signal=${signal ?? 'null'})${tail ? `\n${tail}` : ''}`,
+        );
+      }
     });
 
     if (this.bridge) {
@@ -339,7 +455,10 @@ export class CodexPersistentSession implements ManagedCliSession {
     }
 
     const command = resolveCodexCommand(params.binPath);
-    const bridge = params.tools && params.tools.length > 0 ? new BridgeToolServer(params.tools) : undefined;
+    const toolMode: CodexSessionToolMode = params.toolMode ?? 'bridge';
+    const hasTools = Boolean(params.tools && params.tools.length > 0);
+    const bridge = toolMode === 'bridge' && hasTools ? new BridgeToolServer(params.tools!) : undefined;
+    const dynamicTools = toolMode === 'native' && hasTools ? buildCodexDynamicToolSpecs(params.tools!) : undefined;
     const stderrTail = new TailRingBuffer(40);
     const rpcTimeoutMs = Math.max(100, Math.min(15_000, params.startupTimeoutMs));
 
@@ -448,6 +567,7 @@ export class CodexPersistentSession implements ManagedCliSession {
             sandbox: 'read-only',
             model: params.model,
             ...(params.systemPrompt ? { developerInstructions: params.systemPrompt } : {}),
+            ...(dynamicTools && dynamicTools.specs.length > 0 ? { dynamicTools: dynamicTools.specs } : {}),
             config: threadConfig,
           },
           rpcTimeoutMs,
@@ -473,6 +593,8 @@ export class CodexPersistentSession implements ManagedCliSession {
         child,
         rpc,
         bridge,
+        toolMode,
+        dynamicToOriginal: dynamicTools?.dynamicToOriginal ?? new Map<string, string>(),
         stderrTail,
       });
       return sessionRef;
@@ -487,7 +609,7 @@ export class CodexPersistentSession implements ManagedCliSession {
     }
   }
 
-  isAlive(): boolean {
+  private isProcessAlive(): boolean {
     return (
       !this.disposed
       && !this.exited
@@ -498,11 +620,57 @@ export class CodexPersistentSession implements ManagedCliSession {
     );
   }
 
+  isAlive(): boolean {
+    if (this.disposed) return false;
+    // Keep a suspended tool-wait session discoverable as a tombstone so tool-resume
+    // surfaces an explicit TRANSPORT error instead of silently rebuilding & re-running tools.
+    if (this.awaitingToolResults) return true;
+    return this.isProcessAlive() && !this.dirty;
+  }
+
   dispose(): Promise<void> {
     if (!this.disposePromise) {
       this.disposed = true;
+      this.awaitingToolResults = false;
       this.activeTurnHandler = undefined;
+      this.clearBatchCoalesceTimer();
+
+      const turnIdToInterrupt = this.activeTurnId;
+      const pendingInterrupt = this.pendingInterruptPromise;
+      const shouldInterrupt =
+        !pendingInterrupt
+        && Boolean(turnIdToInterrupt)
+        && this.interruptSentForTurnId !== turnIdToInterrupt
+        && (this.pendingDynamicCalls.size > 0 || this.queuedDynamicCalls.length > 0)
+        && !this.exited
+        && !this.rpcClosed;
+
+      this.activeTurnId = undefined;
+      this.pendingInterruptPromise = undefined;
+      this.pendingDynamicCalls.clear();
+      this.queuedDynamicCalls.length = 0;
+
       this.disposePromise = (async () => {
+        if (pendingInterrupt && !this.exited && !this.rpcClosed) {
+          await Promise.race([
+            pendingInterrupt,
+            new Promise<void>((resolve) => {
+              const t = setTimeout(resolve, 500);
+              t.unref?.();
+            }),
+          ]);
+        } else if (shouldInterrupt && turnIdToInterrupt) {
+          this.interruptSentForTurnId = turnIdToInterrupt;
+          try {
+            await this.rpc.request(
+              'turn/interrupt',
+              { threadId: this.remoteSessionId, turnId: turnIdToInterrupt },
+              500,
+            );
+          } catch {
+            // ignore interrupt failure during shutdown
+          }
+        }
         this.rpc.close();
         await terminateChildProcess(this.child);
         await this.bridge?.stop();
@@ -511,11 +679,113 @@ export class CodexPersistentSession implements ManagedCliSession {
     return this.disposePromise;
   }
 
+  private clearBatchCoalesceTimer(): void {
+    if (this.batchCoalesceTimer) {
+      clearTimeout(this.batchCoalesceTimer);
+      this.batchCoalesceTimer = undefined;
+    }
+    this.batchFirstArrivalAt = 0;
+  }
+
+  private markSuspendedSessionBroken(reason: string): void {
+    this.dirty = true;
+    this.activeTurnId = undefined;
+    this.clearBatchCoalesceTimer();
+    this.pendingDynamicCalls.clear();
+    this.queuedDynamicCalls.length = 0;
+    if (!this.suspendedFailureReason) {
+      this.suspendedFailureReason = reason;
+    }
+  }
+
+  private scheduleDynamicToolBatchFlush(): void {
+    if (this.queuedDynamicCalls.length === 0 || !this.activeTurnHandler) return;
+    const now = Date.now();
+    if (this.batchFirstArrivalAt === 0) {
+      this.batchFirstArrivalAt = now;
+    }
+    const elapsed = now - this.batchFirstArrivalAt;
+    const remainingCap = Math.max(0, DYNAMIC_TOOL_MAX_COALESCE_MS - elapsed);
+    const delay = Math.min(DYNAMIC_TOOL_COALESCE_MS, remainingCap);
+
+    if (this.batchCoalesceTimer) {
+      clearTimeout(this.batchCoalesceTimer);
+      this.batchCoalesceTimer = undefined;
+    }
+
+    if (delay === 0) {
+      this.flushDynamicToolBatch();
+      return;
+    }
+
+    this.batchCoalesceTimer = setTimeout(() => {
+      this.batchCoalesceTimer = undefined;
+      this.flushDynamicToolBatch();
+    }, delay);
+    this.batchCoalesceTimer.unref?.();
+  }
+
+  private flushDynamicToolBatch(): void {
+    this.clearBatchCoalesceTimer();
+    if (this.queuedDynamicCalls.length === 0 || !this.activeTurnHandler) return;
+    const batch = this.queuedDynamicCalls.splice(0, this.queuedDynamicCalls.length);
+    this.activeTurnHandler.onDynamicToolCalls(batch);
+  }
+
+  private handleDynamicToolCallRequest(id: string | number, params: Record<string, unknown>): void {
+    if (typeof params.threadId === 'string' && this.remoteSessionId && params.threadId !== this.remoteSessionId) {
+      this.rpc.replyError(id, -32602, `Unexpected threadId for item/tool/call: ${params.threadId}`);
+      return;
+    }
+
+    const rawToolName = pickStr(params.tool, params.name) ?? '';
+    const originalName = this.toolMode === 'native' ? this.dynamicToOriginal.get(rawToolName) : undefined;
+    if (!originalName) {
+      this.rpc.replyResult(id, {
+        contentItems: [{ type: 'inputText', text: 'Unknown tool' }],
+        success: false,
+      });
+      return;
+    }
+
+    if (this.disposed || this.exited) {
+      return;
+    }
+
+    const rawCallId = pickStr(params.callId, params.call_id);
+    const callId = rawCallId || `call_${String(id)}_${randomUUID().slice(0, 8)}`;
+    const turnId = pickStr(params.turnId, params.turn_id);
+    if (turnId && !this.activeTurnId) {
+      this.activeTurnId = turnId;
+    }
+
+    const call: CapturedToolCall = {
+      id: callId,
+      name: originalName,
+      arguments: serializeDynamicToolArguments(params.arguments),
+    };
+
+    this.pendingDynamicCalls.set(callId, {
+      rpcId: id,
+      call,
+      ...(turnId ? { turnId } : {}),
+    });
+    this.queuedDynamicCalls.push(call);
+
+    if (this.activeTurnHandler) {
+      this.scheduleDynamicToolBatchFlush();
+    }
+  }
+
   private handleRpcMessage(msg: JsonRpcMessage): void {
     if (!msg.method) return;
     const params = asRecord(msg.params);
 
     if (msg.id !== undefined) {
+      if (msg.method === 'item/tool/call') {
+        this.handleDynamicToolCallRequest(msg.id, params);
+        return;
+      }
       handleCodexServerRequest(this.rpc, msg.id, msg.method, params);
       return;
     }
@@ -524,7 +794,23 @@ export class CodexPersistentSession implements ManagedCliSession {
       return;
     }
 
-    this.activeTurnHandler?.onNotification(msg.method, params);
+    if (this.activeTurnHandler) {
+      this.activeTurnHandler.onNotification(msg.method, params);
+      return;
+    }
+
+    if (msg.method === 'turn/completed' && this.awaitingToolResults) {
+      const turn = asRecord(params.turn);
+      const status = typeof turn.status === 'string' ? turn.status : 'completed';
+      const errMsg = typeof asRecord(turn.error).message === 'string'
+        ? (asRecord(turn.error).message as string)
+        : undefined;
+      this.markSuspendedSessionBroken(
+        errMsg
+          ? `Codex turn ended prematurely while awaiting tool results (status=${status}): ${errMsg}`
+          : `Codex turn ended prematurely while awaiting tool results (status=${status})`,
+      );
+    }
   }
 
   async runTurn(params: CodexRunTurnParams): Promise<SessionTurnOutcome> {
@@ -533,16 +819,139 @@ export class CodexPersistentSession implements ManagedCliSession {
       emitter.finishAborted('Request aborted before starting Codex turn');
       return { keepSession: false };
     }
-    if (!this.isAlive()) {
+    if (!this.isProcessAlive() || this.dirty || this.awaitingToolResults || this.activeTurnId) {
       emitter.finishError('TRANSPORT', 'Codex persistent session is no longer alive');
       return { keepSession: false };
     }
 
+    return this.executeActiveTurn({
+      kind: 'start',
+      options,
+      promptText,
+      timeoutMs,
+      emitter,
+    });
+  }
+
+  async resumeToolTurn(params: CodexResumeToolTurnParams): Promise<SessionTurnOutcome> {
+    const { options, toolMessages, timeoutMs, emitter } = params;
+    if (options.signal?.aborted) {
+      this.awaitingToolResults = false;
+      emitter.finishAborted('Request aborted before resuming Codex tool turn');
+      return { keepSession: false };
+    }
+    if (!this.isProcessAlive()) {
+      this.awaitingToolResults = false;
+      emitter.finishError(
+        'TRANSPORT',
+        this.suspendedFailureReason || 'Codex persistent session exited while awaiting tool results',
+      );
+      return { keepSession: false };
+    }
+    if (this.dirty || !this.awaitingToolResults) {
+      this.awaitingToolResults = false;
+      emitter.finishError(
+        'TRANSPORT',
+        this.suspendedFailureReason || 'Codex turn is no longer awaiting tool results',
+      );
+      return { keepSession: false };
+    }
+    if (toolMessages.length === 0) {
+      this.awaitingToolResults = false;
+      emitter.finishError('TRANSPORT', 'Codex tool-resume called without tool result messages');
+      return { keepSession: false };
+    }
+
+    const preparedReplies: PreparedDynamicToolReply[] = [];
+    const seenCallIds = new Set<string>();
+    for (const msg of toolMessages) {
+      const parsed = parseToolResultMessage(msg);
+      if (!parsed.callId || seenCallIds.has(parsed.callId)) {
+        this.awaitingToolResults = false;
+        emitter.finishError(
+          'TRANSPORT',
+          parsed.callId
+            ? `Duplicate Codex dynamic tool result for callId=${parsed.callId}`
+            : 'Missing callId on tool result message during Codex tool-resume',
+        );
+        return { keepSession: false };
+      }
+      const pending = this.pendingDynamicCalls.get(parsed.callId);
+      if (!pending) {
+        this.awaitingToolResults = false;
+        emitter.finishError(
+          'TRANSPORT',
+          `No pending Codex dynamic tool call found for callId=${parsed.callId}`,
+        );
+        return { keepSession: false };
+      }
+      seenCallIds.add(parsed.callId);
+      const resolvedImages = await resolveToolResultImages(parsed.images);
+      preparedReplies.push({
+        callId: parsed.callId,
+        rpcId: pending.rpcId,
+        response: toCodexDynamicToolResponse(parsed, resolvedImages),
+      });
+    }
+
+    if (options.signal?.aborted) {
+      this.awaitingToolResults = false;
+      emitter.finishAborted('Request aborted while preparing Codex tool results');
+      return { keepSession: false };
+    }
+    if (!this.isProcessAlive() || this.dirty) {
+      this.awaitingToolResults = false;
+      emitter.finishError(
+        'TRANSPORT',
+        this.suspendedFailureReason || 'Codex persistent session terminated before tool results could be sent',
+      );
+      return { keepSession: false };
+    }
+    for (const reply of preparedReplies) {
+      if (!this.pendingDynamicCalls.has(reply.callId)) {
+        this.awaitingToolResults = false;
+        emitter.finishError(
+          'TRANSPORT',
+          `Pending Codex dynamic tool call vanished before resume for callId=${reply.callId}`,
+        );
+        return { keepSession: false };
+      }
+    }
+
+    return this.executeActiveTurn({
+      kind: 'resume',
+      options,
+      preparedReplies,
+      timeoutMs,
+      emitter,
+    });
+  }
+
+  private async executeActiveTurn(
+    phase:
+      | {
+          readonly kind: 'start';
+          readonly options: GenerateOptions;
+          readonly promptText: string;
+          readonly timeoutMs: number;
+          readonly emitter: StreamChunkChannel;
+        }
+      | {
+          readonly kind: 'resume';
+          readonly options: GenerateOptions;
+          readonly preparedReplies: readonly PreparedDynamicToolReply[];
+          readonly timeoutMs: number;
+          readonly emitter: StreamChunkChannel;
+        },
+  ): Promise<SessionTurnOutcome> {
+    const { options, timeoutMs, emitter } = phase;
     const stopFilter = createStopSequenceFilter(options.stop);
-    let activeTurnId: string | undefined;
+
     let timedOut = false;
     let hitStopSequence = false;
-    let hitToolHandoff = false;
+    let hitBridgeToolHandoff = false;
+    let suspendedForDynamicTools = false;
+    let suspendedToolCallIds: string[] = [];
     let hitErrorOrAbort = false;
     let completedCleanly = false;
     let lastAgentItemId: string | undefined;
@@ -558,14 +967,17 @@ export class CodexPersistentSession implements ManagedCliSession {
     turnDone.catch(() => {});
 
     const sendInterrupt = () => {
-      if (!activeTurnId) return;
-      void this.rpc
-        .request('turn/interrupt', { threadId: this.remoteSessionId, turnId: activeTurnId }, 3_000)
+      const turnId = this.activeTurnId;
+      if (!turnId || this.interruptSentForTurnId === turnId) return;
+      this.interruptSentForTurnId = turnId;
+      this.pendingInterruptPromise = this.rpc
+        .request('turn/interrupt', { threadId: this.remoteSessionId, turnId }, 1_000)
         .catch(() => {});
     };
 
     const onAbort = () => {
       hitErrorOrAbort = true;
+      this.clearBatchCoalesceTimer();
       sendInterrupt();
       emitter.finishAborted('Request aborted by caller');
       rejectTurnDone(new Error('ABORTED'));
@@ -574,6 +986,7 @@ export class CodexPersistentSession implements ManagedCliSession {
     const timeoutTimer = setTimeout(() => {
       timedOut = true;
       hitErrorOrAbort = true;
+      this.clearBatchCoalesceTimer();
       sendInterrupt();
       emitter.finishError('TIMEOUT', `Codex request timed out after ${timeoutMs}ms`);
       rejectTurnDone(new Error('TIMEOUT'));
@@ -588,7 +1001,9 @@ export class CodexPersistentSession implements ManagedCliSession {
           case 'turn/started': {
             const turn = asRecord(notifParams.turn);
             if (typeof turn.id === 'string') {
-              activeTurnId = turn.id;
+              this.activeTurnId = turn.id;
+              this.interruptSentForTurnId = undefined;
+              this.pendingInterruptPromise = undefined;
             }
             return;
           }
@@ -619,6 +1034,7 @@ export class CodexPersistentSession implements ManagedCliSession {
             if (filtered.emit) emitter.pushTextDelta(filtered.emit);
             if (filtered.hitStop && !emitter.hasEnded) {
               hitStopSequence = true;
+              this.clearBatchCoalesceTimer();
               sendInterrupt();
               emitter.finishStop();
               resolveTurnDone();
@@ -641,13 +1057,16 @@ export class CodexPersistentSession implements ManagedCliSession {
             return;
           }
           case 'turn/completed': {
-            activeTurnId = undefined;
+            this.activeTurnId = undefined;
+            this.clearBatchCoalesceTimer();
+            this.pendingDynamicCalls.clear();
+            this.queuedDynamicCalls.length = 0;
             if (emitter.hasEnded) {
               resolveTurnDone();
               return;
             }
             if (this.bridge?.hasCapturedCalls()) {
-              hitToolHandoff = true;
+              hitBridgeToolHandoff = true;
               emitter.emitToolCalls(this.bridge.getCapturedCalls());
               emitter.finishToolCalls();
               resolveTurnDone();
@@ -685,6 +1104,7 @@ export class CodexPersistentSession implements ManagedCliSession {
               const classified = classifyCliFailureCode(errMsg);
               if (classified.code !== 'TRANSPORT') {
                 hitErrorOrAbort = true;
+                this.clearBatchCoalesceTimer();
                 emitter.finishError(classified.code, classified.message);
                 resolveTurnDone();
               }
@@ -695,15 +1115,29 @@ export class CodexPersistentSession implements ManagedCliSession {
       },
       onBridgeToolCalls: (calls) => {
         if (!emitter.hasEnded && calls.length > 0) {
-          hitToolHandoff = true;
+          hitBridgeToolHandoff = true;
           emitter.emitToolCalls(calls);
           emitter.finishToolCalls();
           sendInterrupt();
           resolveTurnDone();
         }
       },
+      onDynamicToolCalls: (calls) => {
+        if (emitter.hasEnded || calls.length === 0) return;
+        const flushed = stopFilter.flush();
+        if (flushed) emitter.pushTextDelta(flushed);
+        suspendedForDynamicTools = true;
+        suspendedToolCallIds = calls.map((c) => c.id);
+        emitter.emitToolCalls(calls);
+        emitter.finishToolCalls();
+        resolveTurnDone();
+      },
       onProcessError: (err) => {
         hitErrorOrAbort = true;
+        this.activeTurnId = undefined;
+        this.clearBatchCoalesceTimer();
+        this.pendingDynamicCalls.clear();
+        this.queuedDynamicCalls.length = 0;
         if (!this.disposed && !emitter.hasEnded) {
           const tail = this.stderrTail.summary();
           const detail = `Codex CLI 启动失败: ${err.message}${tail ? `\n${tail}` : ''}`;
@@ -714,6 +1148,10 @@ export class CodexPersistentSession implements ManagedCliSession {
       },
       onProcessExit: (code, signal) => {
         hitErrorOrAbort = true;
+        this.activeTurnId = undefined;
+        this.clearBatchCoalesceTimer();
+        this.pendingDynamicCalls.clear();
+        this.queuedDynamicCalls.length = 0;
         if (!this.disposed && !emitter.hasEnded) {
           const tail = this.stderrTail.summary();
           const detail = `Codex CLI 意外退出 (code=${code ?? 'null'}, signal=${signal ?? 'null'})${tail ? `\n${tail}` : ''}`;
@@ -725,29 +1163,48 @@ export class CodexPersistentSession implements ManagedCliSession {
     };
 
     this.activeTurnHandler = handler;
+    this.awaitingToolResults = false;
 
     try {
-      const turnStartTimeoutMs = Math.max(100, Math.min(15_000, timeoutMs));
-      const turnStartPromise = this.rpc.request(
-        'turn/start',
-        {
-          threadId: this.remoteSessionId,
-          input: [{ type: 'text', text: promptText }],
-          ...(options.reasoningEffort ? { effort: options.reasoningEffort } : {}),
-        },
-        turnStartTimeoutMs,
-      );
-      turnStartPromise.catch(() => {});
+      if (phase.kind === 'start') {
+        const turnStartTimeoutMs = Math.max(100, Math.min(15_000, timeoutMs));
+        const turnStartPromise = this.rpc.request(
+          'turn/start',
+          {
+            threadId: this.remoteSessionId,
+            input: [{ type: 'text', text: phase.promptText }],
+            ...(options.reasoningEffort ? { effort: options.reasoningEffort } : {}),
+          },
+          turnStartTimeoutMs,
+        );
+        turnStartPromise
+          .then((res) => {
+            const turnObj = asRecord(asRecord(res).turn);
+            if (!this.activeTurnId && typeof turnObj.id === 'string') {
+              this.activeTurnId = turnObj.id;
+            }
+          })
+          .catch(() => {});
 
-      const first = await Promise.race([
-        turnStartPromise.then((res) => ({ kind: 'started' as const, res })),
-        turnDone.then(() => ({ kind: 'done' as const })),
-      ]);
+        const first = await Promise.race([
+          turnStartPromise.then((res) => ({ kind: 'started' as const, res })),
+          turnDone.then(() => ({ kind: 'done' as const })),
+        ]);
 
-      if (first.kind === 'started') {
-        const turnObj = asRecord(asRecord(first.res).turn);
-        if (!activeTurnId && typeof turnObj.id === 'string') {
-          activeTurnId = turnObj.id;
+        if (first.kind === 'started') {
+          const turnObj = asRecord(asRecord(first.res).turn);
+          if (!this.activeTurnId && typeof turnObj.id === 'string') {
+            this.activeTurnId = turnObj.id;
+          }
+          await turnDone;
+        }
+      } else {
+        for (const reply of phase.preparedReplies) {
+          this.pendingDynamicCalls.delete(reply.callId);
+          this.rpc.replyResult(reply.rpcId, reply.response);
+        }
+        if (this.queuedDynamicCalls.length > 0) {
+          this.scheduleDynamicToolBatchFlush();
         }
         await turnDone;
       }
@@ -766,6 +1223,7 @@ export class CodexPersistentSession implements ManagedCliSession {
       }
     } finally {
       clearTimeout(timeoutTimer);
+      this.clearBatchCoalesceTimer();
       options.signal?.removeEventListener('abort', onAbort);
       if (this.activeTurnHandler === handler) {
         this.activeTurnHandler = undefined;
@@ -773,25 +1231,59 @@ export class CodexPersistentSession implements ManagedCliSession {
     }
 
     const summary = emitter.getEmittedSummary();
-    const keepSession =
-      completedCleanly
+
+    const keepSuspended =
+      suspendedForDynamicTools
+      && suspendedToolCallIds.length > 0
       && !hitStopSequence
-      && !hitToolHandoff
+      && !hitBridgeToolHandoff
       && !hitErrorOrAbort
       && !timedOut
       && !options.signal?.aborted
-      && this.isAlive()
-      && summary.finishKind === 'stop';
+      && this.isProcessAlive()
+      && !this.dirty
+      && summary.finishKind === 'tool-calls';
 
-    if (keepSession) {
+    if (keepSuspended) {
+      this.awaitingToolResults = true;
       return {
         keepSession: true,
+        awaitingToolCallIds: suspendedToolCallIds,
         assistantOutput: {
           text: summary.text,
           toolCallIds: summary.toolCallIds,
         },
       };
     }
+
+    const keepCompleted =
+      completedCleanly
+      && !suspendedForDynamicTools
+      && !hitStopSequence
+      && !hitBridgeToolHandoff
+      && !hitErrorOrAbort
+      && !timedOut
+      && !options.signal?.aborted
+      && this.isProcessAlive()
+      && !this.dirty
+      && summary.finishKind === 'stop';
+
+    if (keepCompleted) {
+      this.awaitingToolResults = false;
+      this.activeTurnId = undefined;
+      this.pendingDynamicCalls.clear();
+      this.queuedDynamicCalls.length = 0;
+      return {
+        keepSession: true,
+        awaitingToolCallIds: [],
+        assistantOutput: {
+          text: summary.text,
+          toolCallIds: summary.toolCallIds,
+        },
+      };
+    }
+
+    this.awaitingToolResults = false;
     return { keepSession: false };
   }
 }
@@ -818,6 +1310,7 @@ async function runCodexEphemeralTurn(
       model: options.model,
       systemPrompt: serialized.systemPrompt,
       tools: serialized.hasTools ? options.tools : undefined,
+      toolMode: 'bridge',
       reasoningEffort: options.reasoningEffort,
       includeThreadReasoningEffort: true,
       startupTimeoutMs: timeoutMs,
@@ -876,7 +1369,7 @@ export async function runCodexStreamTurn(
     return;
   }
 
-  const extracted = extractSystemAndMessages(options, { includeToolBridgeDirective: true });
+  const extracted = extractSystemAndMessages(options, { toolDirectiveMode: 'native' });
   const sessionSignature = buildCodexSessionSignature({
     binPath,
     model: options.model,
@@ -889,6 +1382,7 @@ export async function runCodexStreamTurn(
       kind: 'codex',
       options,
       sessionSignature,
+      toolDirectiveMode: 'native',
       createSession: () =>
         CodexPersistentSession.create({
           providerId: options.provider,
@@ -898,11 +1392,20 @@ export async function runCodexStreamTurn(
           model: options.model,
           systemPrompt: extracted.systemPrompt,
           tools: extracted.hasTools ? options.tools : undefined,
+          toolMode: 'native',
           includeThreadReasoningEffort: false,
           startupTimeoutMs: timeoutMs,
           signal: options.signal,
         }),
-      runTurn: async ({ session, mode, deltaMessages }) => {
+      runTurn: async ({ session, mode, deltaMessages, toolMessages }) => {
+        if (mode === 'tool-resume') {
+          return session.resumeToolTurn({
+            options,
+            toolMessages,
+            timeoutMs,
+            emitter,
+          });
+        }
         const promptText = serializeMessagesDelta(deltaMessages, {
           isContinuation: mode !== 'cold',
         });

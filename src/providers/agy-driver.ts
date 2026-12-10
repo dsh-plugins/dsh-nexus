@@ -1,8 +1,8 @@
 import type { ChildProcess } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { BridgeToolServer, type CapturedToolCall } from '../bridge/mcp-tool-bridge.js';
+import { BridgeToolServer, type CapturedToolCall, type McpToolCallResultPayload } from '../bridge/mcp-tool-bridge.js';
 import { execCliFile, spawnCli } from '../cli/cli-spawn.js';
 import { LineRpcChannel, TailRingBuffer, type JsonRpcMessage } from '../cli/line-rpc.js';
 import {
@@ -10,7 +10,14 @@ import {
   type DiscoveredCliModel,
   type DiscoveredReasoningEffort,
 } from '../shared/types.js';
-import { classifyCliFailureCode, type GenerateOptions, type RequestMessage, type TokenUsage, type ToolSchema } from './dsh-llm-types.js';
+import {
+  classifyCliFailureCode,
+  type GenerateOptions,
+  type ImageBlock,
+  type RequestMessage,
+  type TokenUsage,
+  type ToolSchema,
+} from './dsh-llm-types.js';
 import { asRecord, extractFirstLine, pickStr, terminateChildProcess, type CliProbeResult, type DriverTurnContext } from './driver-types.js';
 import {
   computeStableHash,
@@ -23,6 +30,12 @@ import {
 } from './prompt-serializer.js';
 import { CliSessionManager, type ManagedCliSession, type SessionTurnOutcome } from './session-manager.js';
 import type { StreamChunkChannel } from './stream-emitter.js';
+import {
+  parseToolResultMessage,
+  toMcpToolResultPayload,
+  type ParsedToolResultMessage,
+  type ResolvedImageData,
+} from './tool-result-format.js';
 
 export const FALLBACK_AGY_MODELS: readonly DiscoveredCliModel[] = [
   {
@@ -266,12 +279,24 @@ export interface AgyUsageUpdateSnapshot {
   readonly size?: number;
 }
 
+const MAX_SET_TIMEOUT_MS = 2_147_483_647;
+const MIN_LONG_LIVED_PROMPT_RPC_TIMEOUT_MS = 60 * 60 * 1_000;
+
+interface InFlightAgyPrompt {
+  readonly promise: Promise<Record<string, unknown>>;
+  settled: boolean;
+  result?: Record<string, unknown>;
+  error?: Error;
+}
+
 interface ActiveAgyTurn {
   readonly emitter: StreamChunkChannel;
   readonly stopFilter: StopSequenceFilter;
   readonly onStopHit: () => void;
-  readonly onBridgeCalls: (calls: readonly CapturedToolCall[]) => void;
+  readonly onPromptResolved: (result: Record<string, unknown>) => void;
+  readonly onPromptRejected: (err: Error) => void;
   readonly onProcessExit: (err: Error) => void;
+  readonly onBridgeDisconnect: (callId: string) => void;
 }
 
 function handleAgyServerRequest(
@@ -334,6 +359,10 @@ export class AgyPersistentSession implements ManagedCliSession {
   private closing = false;
   private disposePromise: Promise<void> | undefined;
   private activeTurn: ActiveAgyTurn | undefined;
+  private inFlightPrompt: InFlightAgyPrompt | undefined;
+  private awaitingToolResults = false;
+  private awaitingToolCallIds: readonly string[] = [];
+  private suspendedFailure: Error | undefined;
   private exitError: Error | undefined;
   private readonly exitWaiters = new Set<(err: Error) => void>();
 
@@ -364,14 +393,6 @@ export class AgyPersistentSession implements ManagedCliSession {
     this.latestSessionRes = params.latestSessionRes;
     this.currentModel = params.currentModel;
     this.currentEffort = params.currentEffort;
-
-    if (this.bridge) {
-      void this.bridge.waitForCapturedCalls().then((calls) => {
-        if (calls.length > 0) {
-          this.activeTurn?.onBridgeCalls(calls);
-        }
-      });
-    }
   }
 
   get lastUsageUpdate(): AgyUsageUpdateSnapshot | undefined {
@@ -382,7 +403,7 @@ export class AgyPersistentSession implements ManagedCliSession {
     return this.stderrTail.summary();
   }
 
-  isAlive(): boolean {
+  isProcessAlive(): boolean {
     return (
       this.alive
       && !this.closing
@@ -390,6 +411,97 @@ export class AgyPersistentSession implements ManagedCliSession {
       && this.child.signalCode === null
       && !this.child.killed
     );
+  }
+
+  isAlive(): boolean {
+    if (this.closing) return false;
+    // Keep the session entry eligible for tool-resume while awaiting tool results so that
+    // a mid-suspension process exit or MCP disconnect surfaces an explicit TRANSPORT error
+    // on Turn 1B instead of silently rebuilding and re-running side-effecting tools.
+    if (this.awaitingToolResults) {
+      return true;
+    }
+    return this.isProcessAlive() && !this.suspendedFailure;
+  }
+
+  getInFlightPrompt(): InFlightAgyPrompt | undefined {
+    return this.inFlightPrompt;
+  }
+
+  hasActiveInFlightPrompt(): boolean {
+    return Boolean(this.inFlightPrompt && !this.inFlightPrompt.settled);
+  }
+
+  getSuspendedFailure(): Error | undefined {
+    return this.suspendedFailure;
+  }
+
+  enterAwaitingToolResults(callIds: readonly string[]): void {
+    this.awaitingToolResults = true;
+    this.awaitingToolCallIds = [...callIds];
+  }
+
+  resumeFromToolWait(): void {
+    this.awaitingToolResults = false;
+    this.awaitingToolCallIds = [];
+  }
+
+  clearInFlightPrompt(): void {
+    this.inFlightPrompt = undefined;
+    this.awaitingToolResults = false;
+    this.awaitingToolCallIds = [];
+  }
+
+  validateToolResume(parsedCalls: readonly ParsedToolResultMessage[]): { ok: true } | { ok: false; reason: string } {
+    if (this.suspendedFailure) {
+      return { ok: false, reason: this.suspendedFailure.message };
+    }
+    if (!this.isProcessAlive()) {
+      return {
+        ok: false,
+        reason: this.exitError?.message ?? 'Antigravity process exited while awaiting tool results',
+      };
+    }
+    if (!this.inFlightPrompt || this.inFlightPrompt.settled) {
+      return {
+        ok: false,
+        reason:
+          this.inFlightPrompt?.error?.message
+          ?? 'Antigravity session/prompt ended unexpectedly while awaiting tool results',
+      };
+    }
+    if (!this.bridge) {
+      return { ok: false, reason: 'Antigravity MCP bridge is unavailable while resuming tool results' };
+    }
+    if (parsedCalls.length === 0) {
+      return { ok: false, reason: 'No tool result messages supplied for Antigravity tool-resume' };
+    }
+
+    const providedIds = new Set<string>();
+    for (const parsed of parsedCalls) {
+      const callId = parsed.callId.trim();
+      if (!callId) {
+        return { ok: false, reason: 'Tool result message is missing callId for Antigravity tool-resume' };
+      }
+      if (!this.bridge.isPendingCallAlive(callId)) {
+        return {
+          ok: false,
+          reason: `Suspended MCP tool call "${callId}" is no longer alive (client disconnected or expired)`,
+        };
+      }
+      providedIds.add(callId);
+    }
+
+    for (const expectedId of this.awaitingToolCallIds) {
+      if (!providedIds.has(expectedId) || !this.bridge.isPendingCallAlive(expectedId)) {
+        return {
+          ok: false,
+          reason: `Expected suspended MCP tool call "${expectedId}" is missing or no longer alive`,
+        };
+      }
+    }
+
+    return { ok: true };
   }
 
   setActiveTurn(turn: ActiveAgyTurn): void {
@@ -448,10 +560,23 @@ export class AgyPersistentSession implements ManagedCliSession {
     }
   }
 
+  markBridgeClientDisconnected(callId: string): void {
+    if (this.closing) return;
+    const err = new Error(`MCP bridge client disconnected while awaiting tool result (${callId})`);
+    if (this.activeTurn) {
+      this.activeTurn.onBridgeDisconnect(callId);
+    } else if (this.awaitingToolResults) {
+      this.suspendedFailure ??= err;
+    }
+  }
+
   markProcessError(err: Error): void {
     this.alive = false;
     if (this.closing) return;
     this.exitError = err;
+    if (!this.activeTurn && this.awaitingToolResults) {
+      this.suspendedFailure ??= err;
+    }
     for (const waiter of this.exitWaiters) {
       waiter(err);
     }
@@ -467,6 +592,9 @@ export class AgyPersistentSession implements ManagedCliSession {
       `agy acp 进程意外退出 (code=${code ?? 'null'}, signal=${signal ?? 'null'})${tail ? `\n${tail}` : ''}`,
     );
     this.exitError = err;
+    if (!this.activeTurn && this.awaitingToolResults) {
+      this.suspendedFailure ??= err;
+    }
     for (const waiter of this.exitWaiters) {
       waiter(err);
     }
@@ -480,15 +608,63 @@ export class AgyPersistentSession implements ManagedCliSession {
     }
   }
 
-  sendPrompt(promptText: string, timeoutMs: number): Promise<Record<string, unknown>> {
-    return this.rpc.request(
+  abortInFlight(reason: string): void {
+    this.bridge?.cancelActiveBatch(reason);
+    this.bridge?.rejectAllPendingCalls(reason);
+    this.sendCancel();
+  }
+
+  startPrompt(promptText: string, timeoutMs: number): InFlightAgyPrompt {
+    this.suspendedFailure = undefined;
+    this.awaitingToolResults = false;
+    this.awaitingToolCallIds = [];
+
+    const rpcTimeoutMs = Math.min(
+      MAX_SET_TIMEOUT_MS,
+      Math.max(timeoutMs, MIN_LONG_LIVED_PROMPT_RPC_TIMEOUT_MS),
+    );
+    const rawPromise = this.rpc.request(
       'session/prompt',
       {
         sessionId: this.remoteSessionId,
         prompt: [{ type: 'text', text: promptText }],
       },
-      timeoutMs,
+      rpcTimeoutMs,
     );
+
+    const inFlight: InFlightAgyPrompt = {
+      promise: rawPromise,
+      settled: false,
+    };
+    this.inFlightPrompt = inFlight;
+
+    rawPromise.then(
+      (res) => {
+        inFlight.settled = true;
+        inFlight.result = asRecord(res);
+        if (this.inFlightPrompt !== inFlight) return;
+        if (this.activeTurn) {
+          this.activeTurn.onPromptResolved(inFlight.result);
+        } else if (this.awaitingToolResults && !this.closing) {
+          this.suspendedFailure ??= new Error(
+            'Antigravity session/prompt completed unexpectedly while awaiting tool results',
+          );
+        }
+      },
+      (err) => {
+        const error = err instanceof Error ? err : new Error(String(err));
+        inFlight.settled = true;
+        inFlight.error = error;
+        if (this.inFlightPrompt !== inFlight) return;
+        if (this.activeTurn) {
+          this.activeTurn.onPromptRejected(error);
+        } else if (this.awaitingToolResults && !this.closing) {
+          this.suspendedFailure ??= error;
+        }
+      },
+    );
+
+    return inFlight;
   }
 
   async hotSwitchModelAndEffort(
@@ -644,10 +820,19 @@ export class AgyPersistentSession implements ManagedCliSession {
   }
 
   private async disposeInternal(): Promise<void> {
+    const hadInFlightPrompt = Boolean(this.inFlightPrompt && !this.inFlightPrompt.settled);
     this.closing = true;
     this.alive = false;
+    this.awaitingToolResults = false;
+    this.awaitingToolCallIds = [];
     this.activeTurn = undefined;
+    this.inFlightPrompt = undefined;
     this.exitWaiters.clear();
+    this.bridge?.cancelActiveBatch('Antigravity session disposed');
+    this.bridge?.rejectAllPendingCalls('Antigravity session disposed');
+    if (hadInFlightPrompt) {
+      this.rpc.notify('session/cancel', { sessionId: this.remoteSessionId });
+    }
     this.rpc.close();
     await terminateChildProcess(this.child);
     await this.bridge?.stop();
@@ -668,7 +853,6 @@ async function createAgyPersistentSession(params: {
   readonly signal?: AbortSignal;
 }): Promise<AgyPersistentSession> {
   const hasTools = Array.isArray(params.tools) && params.tools.length > 0;
-  const bridge = hasTools ? new BridgeToolServer(params.tools!) : undefined;
   const stderrTail = new TailRingBuffer(40);
 
   let tempDir: string | undefined;
@@ -676,6 +860,15 @@ async function createAgyPersistentSession(params: {
   let rpc: LineRpcChannel | undefined;
   let session: AgyPersistentSession | undefined;
   let initClosing = false;
+
+  const bridge = hasTools
+    ? new BridgeToolServer(params.tools!, {
+        mode: 'deferred',
+        onClientDisconnect: (callId) => {
+          session?.markBridgeClientDisconnected(callId);
+        },
+      })
+    : undefined;
 
   const initTimeoutMs = Math.max(1_000, Math.min(15_000, params.timeoutMs));
 
@@ -848,11 +1041,32 @@ async function createAgyPersistentSession(params: {
   }
 }
 
+async function resolveToolResultImages(images: readonly ImageBlock[]): Promise<ResolvedImageData[]> {
+  if (images.length === 0) return [];
+  const resolved: ResolvedImageData[] = [];
+  for (const img of images) {
+    if (img.offloaded) continue;
+    const filePath = img.attachment?.path || img.attachment?.filePath;
+    if (!filePath) continue;
+    try {
+      const buf = await readFile(filePath);
+      resolved.push({
+        base64: buf.toString('base64'),
+        mediaType: img.attachment?.mediaType || img.attachment?.mimeType || 'image/png',
+      });
+    } catch {
+      // ignore unreadable image attachment and preserve text payload
+    }
+  }
+  return resolved;
+}
+
 async function runTurnOnPersistentSession(
   ctx: {
     readonly session: AgyPersistentSession;
     readonly mode: 'cold' | 'continue' | 'tool-resume';
     readonly deltaMessages: readonly RequestMessage[];
+    readonly toolMessages: readonly RequestMessage[];
     readonly systemPrompt: string;
   },
   options: GenerateOptions,
@@ -864,26 +1078,65 @@ async function runTurnOnPersistentSession(
     return { keepSession: false };
   }
 
-  const { session, mode, deltaMessages, systemPrompt } = ctx;
+  const { session, mode, deltaMessages, toolMessages, systemPrompt } = ctx;
+
+  let resolvedToolPayloads: Array<{ callId: string; payload: McpToolCallResultPayload }> | undefined;
+  if (mode === 'tool-resume') {
+    const parsedTools = toolMessages.map((msg) => parseToolResultMessage(msg));
+    const check = session.validateToolResume(parsedTools);
+    if (!check.ok) {
+      emitter.finishError('TRANSPORT', check.reason);
+      return { keepSession: false };
+    }
+
+    resolvedToolPayloads = [];
+    for (const parsed of parsedTools) {
+      const images = await resolveToolResultImages(parsed.images);
+      resolvedToolPayloads.push({
+        callId: parsed.callId.trim(),
+        payload: toMcpToolResultPayload(parsed, images),
+      });
+    }
+
+    if (options.signal?.aborted) {
+      session.abortInFlight('Request aborted before resuming Antigravity tool call');
+      emitter.finishAborted('Request aborted before resuming Antigravity tool call');
+      return { keepSession: false };
+    }
+
+    const recheck = session.validateToolResume(parsedTools);
+    if (!recheck.ok) {
+      emitter.finishError('TRANSPORT', recheck.reason);
+      return { keepSession: false };
+    }
+  } else if (!session.isProcessAlive() || session.hasActiveInFlightPrompt()) {
+    emitter.finishError('TRANSPORT', 'Antigravity persistent session is not idle for a new prompt');
+    return { keepSession: false };
+  }
+
   const stopFilter = createStopSequenceFilter(options.stop);
   const abortController = new AbortController();
 
   let timedOut = false;
   let aborted = false;
   let hitStopSequence = false;
-  let triggeredToolHandoff = false;
+  let suspendedCalls: readonly CapturedToolCall[] | undefined;
   let turnFailed = false;
   let promptStopReason: string | undefined;
+  let turnSettled = false;
 
   let resolveStopHit!: () => void;
   const stopHitRace = new Promise<void>((resolve) => {
     resolveStopHit = resolve;
   });
 
-  let resolveBridgeRace!: () => void;
-  const bridgeRace = new Promise<void>((resolve) => {
-    resolveBridgeRace = resolve;
+  let resolvePromptDone!: (res: Record<string, unknown>) => void;
+  let rejectPromptDone!: (err: Error) => void;
+  const promptResultPromise = new Promise<Record<string, unknown>>((resolve, reject) => {
+    resolvePromptDone = resolve;
+    rejectPromptDone = reject;
   });
+  promptResultPromise.catch(() => {});
 
   let rejectExitRace!: (err: Error) => void;
   const exitRace = new Promise<never>((_resolve, reject) => {
@@ -892,15 +1145,19 @@ async function runTurnOnPersistentSession(
   exitRace.catch(() => {});
 
   const onAbort = () => {
+    if (turnSettled) return;
+    turnSettled = true;
     aborted = true;
-    session.sendCancel();
+    session.abortInFlight('Request aborted by caller');
     abortController.abort();
     emitter.finishAborted('Request aborted by caller');
   };
 
   const timeoutTimer = setTimeout(() => {
+    if (turnSettled) return;
+    turnSettled = true;
     timedOut = true;
-    session.sendCancel();
+    session.abortInFlight(`Antigravity request timed out after ${timeoutMs}ms`);
     abortController.abort();
     emitter.finishError('TIMEOUT', `Antigravity request timed out after ${timeoutMs}ms`);
   }, timeoutMs);
@@ -912,38 +1169,38 @@ async function runTurnOnPersistentSession(
     emitter,
     stopFilter,
     onStopHit: () => {
+      if (turnSettled) return;
+      turnSettled = true;
       hitStopSequence = true;
-      session.sendCancel();
+      session.abortInFlight('Stop sequence matched');
       emitter.finishStop();
       resolveStopHit();
     },
-    onBridgeCalls: (calls) => {
-      if (!emitter.hasEnded && calls.length > 0) {
-        triggeredToolHandoff = true;
-        emitter.emitToolCalls(calls);
-        emitter.finishToolCalls();
-        session.sendCancel();
+    onPromptResolved: (result) => {
+      if (!turnSettled) {
+        resolvePromptDone(result);
       }
-      resolveBridgeRace();
+    },
+    onPromptRejected: (err) => {
+      if (!turnSettled) {
+        rejectPromptDone(err);
+      }
     },
     onProcessExit: (err) => {
-      rejectExitRace(err);
+      if (!turnSettled) {
+        rejectExitRace(err);
+      }
+    },
+    onBridgeDisconnect: (callId) => {
+      if (!turnSettled) {
+        rejectExitRace(new Error(`MCP bridge client disconnected while awaiting tool result (${callId})`));
+      }
     },
   };
 
   session.setActiveTurn(activeTurn);
 
   try {
-    const promptText =
-      mode === 'cold'
-        ? (() => {
-            const userDelta = serializeMessagesDelta(deltaMessages, { isContinuation: false });
-            return systemPrompt
-              ? `[System Instructions]\n${systemPrompt}\n\n[Conversation]\n${userDelta}`
-              : userDelta;
-          })()
-        : serializeMessagesDelta(deltaMessages, { isContinuation: true });
-
     const abortRace = new Promise<void>((resolveAbort) => {
       if (abortController.signal.aborted) {
         resolveAbort();
@@ -952,44 +1209,102 @@ async function runTurnOnPersistentSession(
       abortController.signal.addEventListener('abort', () => resolveAbort(), { once: true });
     });
 
-    const promptPromise = session.sendPrompt(promptText, timeoutMs);
-    promptPromise.catch(() => {});
+    const batchPromise = session.bridge ? session.bridge.beginBatch() : undefined;
+
+    if (mode === 'tool-resume') {
+      session.resumeFromToolWait();
+      for (const item of resolvedToolPayloads!) {
+        const delivered = session.bridge!.resolveToolCall(item.callId, item.payload);
+        if (!delivered) {
+          turnSettled = true;
+          session.bridge!.cancelActiveBatch(`Failed to resolve suspended MCP tool call (${item.callId})`);
+          emitter.finishError(
+            'TRANSPORT',
+            `Suspended MCP tool call "${item.callId}" disconnected before result delivery`,
+          );
+          return { keepSession: false };
+        }
+      }
+      const inFlight = session.getInFlightPrompt();
+      if (inFlight?.settled) {
+        if (inFlight.error) {
+          rejectPromptDone(inFlight.error);
+        } else {
+          resolvePromptDone(inFlight.result ?? {});
+        }
+      }
+    } else {
+      const promptText =
+        mode === 'cold'
+          ? (() => {
+              const userDelta = serializeMessagesDelta(deltaMessages, { isContinuation: false });
+              return systemPrompt
+                ? `[System Instructions]\n${systemPrompt}\n\n[Conversation]\n${userDelta}`
+                : userDelta;
+            })()
+          : serializeMessagesDelta(deltaMessages, { isContinuation: true });
+
+      session.startPrompt(promptText, timeoutMs);
+    }
+
+    const batchRace = batchPromise
+      ? batchPromise.then(
+          (calls) => {
+            if (turnSettled || emitter.hasEnded || calls.length === 0) {
+              return new Promise<void>(() => {});
+            }
+            turnSettled = true;
+            suspendedCalls = calls;
+            const flushed = stopFilter.flush();
+            if (flushed) emitter.pushTextDelta(flushed);
+            emitter.emitToolCalls(calls);
+            emitter.finishToolCalls();
+            session.enterAwaitingToolResults(calls.map((c) => c.id));
+            return undefined;
+          },
+          () => new Promise<void>(() => {}),
+        )
+      : new Promise<void>(() => {});
+
+    const promptDoneRace = (async () => {
+      const promptRes = await promptResultPromise;
+      if (turnSettled) return;
+      turnSettled = true;
+      session.bridge?.cancelActiveBatch('Antigravity prompt completed');
+      session.clearInFlightPrompt();
+
+      const usage = extractAgyUsage(asRecord(promptRes));
+      if (usage) {
+        emitter.setUsage(usage);
+      }
+      if (emitter.hasEnded) return;
+      const stopReason =
+        typeof asRecord(promptRes).stopReason === 'string'
+          ? (asRecord(promptRes).stopReason as string)
+          : 'end_turn';
+      promptStopReason = stopReason;
+      if (stopReason === 'cancelled' || options.signal?.aborted) {
+        aborted = true;
+        emitter.finishAborted('Antigravity turn cancelled');
+        return;
+      }
+      const flushed = stopFilter.flush();
+      if (flushed) emitter.pushTextDelta(flushed);
+      emitter.finishStop();
+    })();
+    promptDoneRace.catch(() => {});
 
     await Promise.race([
-      (async () => {
-        const promptRes = await promptPromise;
-        const usage = extractAgyUsage(asRecord(promptRes));
-        if (usage) {
-          emitter.setUsage(usage);
-        }
-        if (emitter.hasEnded) return;
-        if (session.bridge?.hasCapturedCalls()) {
-          triggeredToolHandoff = true;
-          emitter.emitToolCalls(session.bridge.getCapturedCalls());
-          emitter.finishToolCalls();
-          return;
-        }
-        const stopReason =
-          typeof asRecord(promptRes).stopReason === 'string'
-            ? (asRecord(promptRes).stopReason as string)
-            : 'end_turn';
-        promptStopReason = stopReason;
-        if (stopReason === 'cancelled' || options.signal?.aborted) {
-          aborted = true;
-          emitter.finishAborted('Antigravity turn cancelled');
-          return;
-        }
-        const flushed = stopFilter.flush();
-        if (flushed) emitter.pushTextDelta(flushed);
-        emitter.finishStop();
-      })(),
-      bridgeRace,
+      promptDoneRace,
+      batchRace,
       stopHitRace,
       abortRace,
       exitRace,
     ]);
   } catch (err) {
+    turnSettled = true;
     turnFailed = true;
+    session.bridge?.cancelActiveBatch('Antigravity turn failed');
     if (!emitter.hasEnded && !timedOut) {
       if (options.signal?.aborted) {
         aborted = true;
@@ -1009,21 +1324,48 @@ async function runTurnOnPersistentSession(
   }
 
   const summary = emitter.getEmittedSummary();
+
+  if (
+    suspendedCalls
+    && suspendedCalls.length > 0
+    && !turnFailed
+    && !aborted
+    && !timedOut
+    && !hitStopSequence
+    && !options.signal?.aborted
+    && summary.finishKind === 'tool-calls'
+    && session.isProcessAlive()
+    && session.hasActiveInFlightPrompt()
+    && !session.getSuspendedFailure()
+  ) {
+    return {
+      keepSession: true,
+      awaitingToolCallIds: suspendedCalls.map((c) => c.id),
+      assistantOutput: {
+        text: summary.text,
+        toolCallIds: summary.toolCallIds,
+      },
+    };
+  }
+
   const isCleanEndTurn =
     !turnFailed
     && !aborted
     && !timedOut
     && !hitStopSequence
-    && !triggeredToolHandoff
+    && !suspendedCalls
     && !options.signal?.aborted
     && promptStopReason === 'end_turn'
     && summary.finishKind === 'stop'
     && summary.toolCallIds.length === 0
-    && session.isAlive();
+    && !(session.bridge?.hasPendingCalls())
+    && session.isProcessAlive()
+    && !session.getSuspendedFailure();
 
   if (isCleanEndTurn) {
     return {
       keepSession: true,
+      awaitingToolCallIds: [],
       assistantOutput: {
         text: summary.text,
         toolCallIds: summary.toolCallIds,
@@ -1061,7 +1403,7 @@ export async function runAgyStreamTurn(
 
   const command = resolveAgyCommand(binPath);
   const { systemPrompt } = extractSystemAndMessages(options, {
-    includeToolBridgeDirective: true,
+    toolDirectiveMode: 'native',
   });
   const sessionSignature = computeStableHash({
     driver: 'agy-acp-v1',
@@ -1079,6 +1421,7 @@ export async function runAgyStreamTurn(
         kind: 'agy',
         options,
         sessionSignature,
+        toolDirectiveMode: 'native',
         createSession: () =>
           createAgyPersistentSession({
             providerId: options.provider,
