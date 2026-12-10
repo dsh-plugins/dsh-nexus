@@ -26,9 +26,16 @@ const TOOL_BRIDGE_SYSTEM_DIRECTIVE = [
   '- Calling a `dsh_bridge` tool immediately hands the call back to DSH; wait for the host to return the tool result on the next turn.',
 ].join('\n');
 
+const NATIVE_TOOL_SYSTEM_DIRECTIVE = [
+  '[DSH Runtime Tools]',
+  '- You are serving as the model backend for DeepSeek Harness (DSH).',
+  '- When you need to inspect files, run code, or execute actions, call ONLY the tools provided by DSH (or the `dsh_bridge` MCP server).',
+  '- NEVER invoke any built-in shell, file, search, or subagent tools native to the local CLI.',
+].join('\n');
+
 export function extractSystemAndMessages(
   options: GenerateOptions,
-  opts?: { includeToolBridgeDirective?: boolean },
+  opts?: { includeToolBridgeDirective?: boolean; toolDirectiveMode?: 'handoff' | 'native' | 'none' },
 ): ExtractedSystemAndMessages {
   const systemParts: string[] = [];
   if (typeof options.system === 'string' && options.system.trim()) {
@@ -48,9 +55,13 @@ export function extractSystemAndMessages(
   }
 
   const hasTools = Array.isArray(options.tools) && options.tools.length > 0;
-  const includeDirective = opts?.includeToolBridgeDirective ?? true;
-  if (hasTools && includeDirective) {
+  const directiveMode =
+    opts?.toolDirectiveMode
+    ?? (opts?.includeToolBridgeDirective === false ? 'none' : 'handoff');
+  if (hasTools && directiveMode === 'handoff') {
     systemParts.push(TOOL_BRIDGE_SYSTEM_DIRECTIVE);
+  } else if (hasTools && directiveMode === 'native') {
+    systemParts.push(NATIVE_TOOL_SYSTEM_DIRECTIVE);
   }
 
   return {

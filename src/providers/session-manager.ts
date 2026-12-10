@@ -231,6 +231,7 @@ export interface RunWithSessionParams<TSession extends ManagedCliSession> {
   readonly kind: CliKind;
   readonly options: GenerateOptions;
   readonly sessionSignature: string;
+  readonly toolDirectiveMode?: 'handoff' | 'native' | 'none';
   readonly createSession: () => Promise<TSession>;
   readonly runTurn: (ctx: {
     readonly session: TSession;
@@ -336,7 +337,7 @@ export class CliSessionManager {
       }
 
       const { systemPrompt, nonSystemMessages, hasTools } = extractSystemAndMessages(params.options, {
-        includeToolBridgeDirective: true,
+        toolDirectiveMode: params.toolDirectiveMode ?? 'handoff',
       });
       const fingerprints = computeMessageFingerprints(nonSystemMessages);
 
