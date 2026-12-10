@@ -17,7 +17,8 @@ import type { ConfigStore } from '../host/config-store.js';
 import { probeAgyCli, runAgyStreamTurn } from './agy-driver.js';
 import { probeClaudeCli, runClaudeStreamTurn } from './claude-driver.js';
 import { probeCodexCli, runCodexStreamTurn } from './codex-driver.js';
-import type { CliProbeResult } from './driver-types.js';
+import type { CliProbeResult, DriverTurnContext } from './driver-types.js';
+import { CliSessionManager, type CliSessionManagerOptions } from './session-manager.js';
 import {
   createLlmFailureError,
   type AdapterRegistrationHandle,
@@ -45,12 +46,14 @@ export interface CliDriverFns {
     binPath: string | undefined,
     timeoutMs: number,
     emitter: StreamChunkChannel,
+    turnContext?: DriverTurnContext,
   ): Promise<void>;
   runClaudeTurn(
     options: GenerateOptions,
     binPath: string | undefined,
     timeoutMs: number,
     emitter: StreamChunkChannel,
+    turnContext?: DriverTurnContext,
   ): Promise<void>;
   runAgyTurn(
     options: GenerateOptions,
@@ -58,6 +61,7 @@ export interface CliDriverFns {
     envJson: string | undefined,
     timeoutMs: number,
     emitter: StreamChunkChannel,
+    turnContext?: DriverTurnContext,
   ): Promise<void>;
 }
 
@@ -81,6 +85,8 @@ export interface CliProviderRegistryOptions {
   configStore: ConfigStore;
   drivers?: Partial<CliDriverFns>;
   cacheTtlMs?: number;
+  sessionManager?: CliSessionManager;
+  sessionManagerOptions?: CliSessionManagerOptions;
   log?: { info?(msg: string): void; warn(msg: string): void; error(msg: string, err?: unknown): void };
 }
 
@@ -193,6 +199,8 @@ export class CliProviderRegistry {
   private readonly cacheTtlMs: number;
   private readonly log: { info?(msg: string): void; warn(msg: string): void; error(msg: string, err?: unknown): void };
   private readonly adapter: CliLlmAdapter;
+  private readonly sessionManager: CliSessionManager;
+  private readonly ownsSessionManager: boolean;
 
   private config: NexusProvidersConfig = DEFAULT_PROVIDERS_CONFIG;
   private readonly probes = new Map<CliKind, CachedProbe>();
@@ -210,6 +218,17 @@ export class CliProviderRegistry {
       error: (msg, err) => console.error(`[dsh-nexus] ${msg}`, err),
     };
     this.adapter = new CliLlmAdapter(this);
+    if (options.sessionManager) {
+      this.sessionManager = options.sessionManager;
+      this.ownsSessionManager = false;
+    } else {
+      this.sessionManager = new CliSessionManager(options.sessionManagerOptions);
+      this.ownsSessionManager = true;
+    }
+  }
+
+  getSessionManager(): CliSessionManager {
+    return this.sessionManager;
   }
 
   async initialize(): Promise<void> {
@@ -316,8 +335,14 @@ export class CliProviderRegistry {
 
     const refreshTargets: CliKind[] = [];
     for (const entry of CLI_PROVIDER_CATALOG) {
-      if (this.signatureFor(entry.kind, prevConfig) !== this.signatureFor(entry.kind, nextConfig)) {
+      const signatureChanged =
+        this.signatureFor(entry.kind, prevConfig) !== this.signatureFor(entry.kind, nextConfig);
+      const disabledNow = this.isEnabled(entry.kind, prevConfig) && !this.isEnabled(entry.kind, nextConfig);
+      if (signatureChanged) {
         refreshTargets.push(entry.kind);
+      }
+      if (signatureChanged || disabledNow) {
+        await this.sessionManager.invalidateByKind(entry.kind);
       }
     }
 
@@ -400,12 +425,25 @@ export class CliProviderRegistry {
     }
 
     const timeoutMs = configSnapshot.requestTimeoutMs;
+    const turnContext: DriverTurnContext = { sessionManager: this.sessionManager };
     if (kind === 'codex') {
-      await this.drivers.runCodexTurn(options, configSnapshot.providers.codex.binPath || undefined, timeoutMs, emitter);
+      await this.drivers.runCodexTurn(
+        options,
+        configSnapshot.providers.codex.binPath || undefined,
+        timeoutMs,
+        emitter,
+        turnContext,
+      );
       return;
     }
     if (kind === 'claude') {
-      await this.drivers.runClaudeTurn(options, configSnapshot.providers.claude.binPath || undefined, timeoutMs, emitter);
+      await this.drivers.runClaudeTurn(
+        options,
+        configSnapshot.providers.claude.binPath || undefined,
+        timeoutMs,
+        emitter,
+        turnContext,
+      );
       return;
     }
     await this.drivers.runAgyTurn(
@@ -414,6 +452,7 @@ export class CliProviderRegistry {
       configSnapshot.providers.agy.envJson || '',
       timeoutMs,
       emitter,
+      turnContext,
     );
   }
 
@@ -483,6 +522,11 @@ export class CliProviderRegistry {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    if (this.ownsSessionManager) {
+      void this.sessionManager.disposeAll().catch((err) => {
+        this.log.warn(`清理 CLI 热会话失败: ${String(err)}`);
+      });
+    }
     const reg = this.registration;
     this.registration = undefined;
     this.registeredProviders = [];
@@ -492,6 +536,25 @@ export class CliProviderRegistry {
       } catch (err) {
         this.log.warn(`注销 CLI LlmAdapter 失败: ${String(err)}`);
       }
+    }
+  }
+
+  async disposeAsync(): Promise<void> {
+    if (!this.disposed) {
+      this.disposed = true;
+      const reg = this.registration;
+      this.registration = undefined;
+      this.registeredProviders = [];
+      if (reg) {
+        try {
+          reg();
+        } catch (err) {
+          this.log.warn(`注销 CLI LlmAdapter 失败: ${String(err)}`);
+        }
+      }
+    }
+    if (this.ownsSessionManager) {
+      await this.sessionManager.disposeAll();
     }
   }
 

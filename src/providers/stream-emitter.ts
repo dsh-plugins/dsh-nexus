@@ -1,5 +1,12 @@
 import type { CapturedToolCall } from '../bridge/mcp-tool-bridge.js';
-import type { ReasoningBlock, StreamChunk, TextBlock, TokenUsage, ToolCallBlock } from './dsh-llm-types.js';
+import type { FinishReason, ReasoningBlock, StreamChunk, TextBlock, TokenUsage, ToolCallBlock } from './dsh-llm-types.js';
+
+export interface EmittedTurnSummary {
+  readonly finishKind: FinishReason['kind'] | undefined;
+  readonly text: string;
+  readonly toolCallIds: readonly string[];
+  readonly toolCalls: readonly CapturedToolCall[];
+}
 
 type ActiveTextualBlock =
   | { index: number; blockType: 'text'; text: string }
@@ -21,6 +28,9 @@ export class StreamChunkChannel implements AsyncIterable<StreamChunk> {
   private emittedBlockCount = 0;
   private pendingUsage: TokenUsage | undefined;
   private emittedToolCallCount = 0;
+  private readonly emittedTexts: string[] = [];
+  private readonly emittedToolCalls: CapturedToolCall[] = [];
+  private finishKind: FinishReason['kind'] | undefined;
 
   get hasEmittedToolCalls(): boolean {
     return this.emittedToolCallCount > 0;
@@ -28,6 +38,17 @@ export class StreamChunkChannel implements AsyncIterable<StreamChunk> {
 
   get hasEnded(): boolean {
     return this.ended;
+  }
+
+  getEmittedSummary(): EmittedTurnSummary {
+    const activeText = this.activeBlock?.blockType === 'text' ? this.activeBlock.text : '';
+    const texts = activeText ? [...this.emittedTexts, activeText] : this.emittedTexts;
+    return {
+      finishKind: this.finishKind,
+      text: texts.join('\n').trim(),
+      toolCallIds: this.emittedToolCalls.map((c) => c.id),
+      toolCalls: [...this.emittedToolCalls],
+    };
   }
 
   pushReasoningDelta(text: string): void {
@@ -80,6 +101,7 @@ export class StreamChunkChannel implements AsyncIterable<StreamChunk> {
       this.enqueue({ type: 'block-end', index, block });
       this.emittedBlockCount += 1;
       this.emittedToolCallCount += 1;
+      this.emittedToolCalls.push({ id: call.id, name: call.name, arguments: call.arguments });
     }
   }
 
@@ -110,6 +132,7 @@ export class StreamChunkChannel implements AsyncIterable<StreamChunk> {
     }
     this.flushUsage();
     this.ended = true;
+    this.finishKind = 'stop';
     this.enqueue({ type: 'finish', reason: { kind: 'stop' } });
   }
 
@@ -122,6 +145,7 @@ export class StreamChunkChannel implements AsyncIterable<StreamChunk> {
     }
     this.flushUsage();
     this.ended = true;
+    this.finishKind = 'tool-calls';
     this.enqueue({ type: 'finish', reason: { kind: 'tool-calls' } });
   }
 
@@ -130,6 +154,7 @@ export class StreamChunkChannel implements AsyncIterable<StreamChunk> {
     this.closeActiveBlock();
     this.flushUsage();
     this.ended = true;
+    this.finishKind = 'aborted';
     this.enqueue({
       type: 'finish',
       reason: {
@@ -144,6 +169,7 @@ export class StreamChunkChannel implements AsyncIterable<StreamChunk> {
     this.closeActiveBlock();
     this.flushUsage();
     this.ended = true;
+    this.finishKind = 'error';
     this.enqueue({
       type: 'finish',
       reason: {
@@ -160,6 +186,9 @@ export class StreamChunkChannel implements AsyncIterable<StreamChunk> {
     if (!this.activeBlock) return;
     const { index, blockType, text } = this.activeBlock;
     this.activeBlock = undefined;
+    if (blockType === 'text' && text.length > 0) {
+      this.emittedTexts.push(text);
+    }
     const block: TextBlock | ReasoningBlock = { type: blockType, text };
     this.enqueue({ type: 'block-end', index, block });
     this.emittedBlockCount += 1;

@@ -1,9 +1,21 @@
-import type { GenerateOptions, KnownContentBlock, RequestMessage } from './dsh-llm-types.js';
+import { createHash } from 'node:crypto';
+import type { GenerateOptions, KnownContentBlock, RequestMessage, ToolSchema } from './dsh-llm-types.js';
 
 export interface SerializedPrompt {
   readonly systemPrompt: string;
   readonly userPrompt: string;
   readonly hasTools: boolean;
+}
+
+export interface ExtractedSystemAndMessages {
+  readonly systemPrompt: string;
+  readonly nonSystemMessages: readonly RequestMessage[];
+  readonly hasTools: boolean;
+}
+
+export interface AssistantMessageSummary {
+  readonly text: string;
+  readonly toolCallIds: readonly string[];
 }
 
 const TOOL_BRIDGE_SYSTEM_DIRECTIVE = [
@@ -14,7 +26,10 @@ const TOOL_BRIDGE_SYSTEM_DIRECTIVE = [
   '- Calling a `dsh_bridge` tool immediately hands the call back to DSH; wait for the host to return the tool result on the next turn.',
 ].join('\n');
 
-export function serializeGenerateOptions(options: GenerateOptions): SerializedPrompt {
+export function extractSystemAndMessages(
+  options: GenerateOptions,
+  opts?: { includeToolBridgeDirective?: boolean },
+): ExtractedSystemAndMessages {
   const systemParts: string[] = [];
   if (typeof options.system === 'string' && options.system.trim()) {
     systemParts.push(options.system.trim());
@@ -33,23 +48,32 @@ export function serializeGenerateOptions(options: GenerateOptions): SerializedPr
   }
 
   const hasTools = Array.isArray(options.tools) && options.tools.length > 0;
-  if (hasTools) {
+  const includeDirective = opts?.includeToolBridgeDirective ?? true;
+  if (hasTools && includeDirective) {
     systemParts.push(TOOL_BRIDGE_SYSTEM_DIRECTIVE);
   }
 
-  const systemPrompt = systemParts.join('\n\n');
+  return {
+    systemPrompt: systemParts.join('\n\n'),
+    nonSystemMessages,
+    hasTools,
+  };
+}
 
-  if (nonSystemMessages.length === 1 && nonSystemMessages[0].role === 'user') {
-    const singleText = renderMessageContent(nonSystemMessages[0].content, { skipReasoning: true }).trim();
-    return {
-      systemPrompt,
-      userPrompt: singleText,
-      hasTools,
-    };
+export function serializeMessagesDelta(
+  messages: readonly RequestMessage[],
+  opts?: { isContinuation?: boolean },
+): string {
+  if (messages.length === 0) {
+    return '';
+  }
+
+  if (messages.length === 1 && messages[0].role === 'user') {
+    return renderMessageContent(messages[0].content, { skipReasoning: true }).trim();
   }
 
   const transcriptParts: string[] = [];
-  for (const msg of nonSystemMessages) {
+  for (const msg of messages) {
     if (msg.role === 'developer') {
       const body = renderMessageContent(msg.content, { skipReasoning: true }).trim();
       if (body) {
@@ -75,10 +99,7 @@ export function serializeGenerateOptions(options: GenerateOptions): SerializedPr
     }
 
     if (msg.role === 'tool') {
-      const callId =
-        (typeof msg.source?.callId === 'string' && msg.source.callId)
-        || (typeof msg.toolCallId === 'string' && msg.toolCallId)
-        || '';
+      const callId = getToolMessageCallId(msg);
       const isError = Boolean(msg.isError || msg.source?.isError);
       const body = renderMessageContent(msg.content, { skipReasoning: true }).trim();
       transcriptParts.push(
@@ -87,15 +108,157 @@ export function serializeGenerateOptions(options: GenerateOptions): SerializedPr
     }
   }
 
-  if (transcriptParts.length > 0) {
+  if (transcriptParts.length > 0 && !opts?.isContinuation) {
     transcriptParts.push('Continue as the assistant responding to the latest user message or tool result above.');
+  } else if (transcriptParts.length > 0 && opts?.isContinuation) {
+    // Only append continuation cue if the delta includes non-user wrapper tags
+    transcriptParts.push('Continue as the assistant responding to the latest message or tool result above.');
   }
+
+  return transcriptParts.join('\n\n');
+}
+
+export function serializeGenerateOptions(options: GenerateOptions): SerializedPrompt {
+  const { systemPrompt, nonSystemMessages, hasTools } = extractSystemAndMessages(options, {
+    includeToolBridgeDirective: true,
+  });
 
   return {
     systemPrompt,
-    userPrompt: transcriptParts.join('\n\n'),
+    userPrompt: serializeMessagesDelta(nonSystemMessages, { isContinuation: false }),
     hasTools,
   };
+}
+
+export function getToolMessageCallId(msg: RequestMessage): string {
+  return (
+    (typeof msg.source?.callId === 'string' && msg.source.callId)
+    || (typeof msg.toolCallId === 'string' && msg.toolCallId)
+    || ''
+  );
+}
+
+export function extractAssistantSummaryFromMessage(msg: RequestMessage): AssistantMessageSummary {
+  if (typeof msg.content === 'string') {
+    return { text: msg.content.trim(), toolCallIds: [] };
+  }
+  if (!Array.isArray(msg.content)) {
+    return { text: '', toolCallIds: [] };
+  }
+  const textParts: string[] = [];
+  const toolCallIds: string[] = [];
+  for (const rawBlock of msg.content) {
+    if (!rawBlock || typeof rawBlock !== 'object') continue;
+    const block = rawBlock as KnownContentBlock;
+    if (block.type === 'text' && typeof block.text === 'string' && block.text.length > 0) {
+      textParts.push(block.text);
+    } else if (block.type === 'tool-call' && typeof block.id === 'string' && block.id.trim()) {
+      toolCallIds.push(block.id.trim());
+    }
+  }
+  return {
+    text: textParts.join('\n').trim(),
+    toolCallIds,
+  };
+}
+
+export function computeStableHash(value: unknown): string {
+  return createHash('sha256').update(stableStringify(value)).digest('hex');
+}
+
+export function computeMessageFingerprints(messages: readonly RequestMessage[]): readonly string[] {
+  return messages.map((msg) =>
+    computeStableHash({
+      role: msg.role,
+      id: msg.id ?? null,
+      toolCallId: getToolMessageCallId(msg) || null,
+      isError: Boolean(msg.isError || msg.source?.isError),
+      content: normalizeMessageContentForFingerprint(msg.content),
+    }),
+  );
+}
+
+export function computeToolsFingerprint(tools: readonly ToolSchema[] | undefined): string {
+  if (!tools || tools.length === 0) return 'none';
+  return computeStableHash(
+    tools.map((tool) => ({
+      name: tool.name,
+      description: tool.description,
+      deferLoading: Boolean(tool.deferLoading),
+      parameters: tool.parameters,
+    })),
+  );
+}
+
+function normalizeMessageContentForFingerprint(content: RequestMessage['content']): unknown {
+  if (typeof content === 'string') {
+    return content;
+  }
+  if (!Array.isArray(content)) {
+    return '';
+  }
+  const blocks: unknown[] = [];
+  for (const rawBlock of content) {
+    if (!rawBlock || typeof rawBlock !== 'object') continue;
+    const block = rawBlock as KnownContentBlock;
+    // Skip reasoning blocks since DSH history replay may omit or re-project prior reasoning
+    if (block.type === 'reasoning') continue;
+    if (block.type === 'image') {
+      blocks.push({
+        type: 'image',
+        offloaded: Boolean(block.offloaded),
+        attachment: block.attachment
+          ? {
+              id: block.attachment.id ?? null,
+              path: block.attachment.path ?? block.attachment.filePath ?? null,
+              filename: block.attachment.filename ?? block.attachment.name ?? null,
+              mediaType: block.attachment.mediaType ?? block.attachment.mimeType ?? null,
+              bytes: block.attachment.bytes ?? null,
+            }
+          : null,
+      });
+      continue;
+    }
+    if (block.type === 'file') {
+      blocks.push({
+        type: 'file',
+        attachment: block.attachment
+          ? {
+              id: block.attachment.id ?? null,
+              path: block.attachment.path ?? block.attachment.filePath ?? null,
+              filename: block.attachment.filename ?? block.attachment.name ?? null,
+              mediaType: block.attachment.mediaType ?? null,
+              bytes: block.attachment.bytes ?? block.attachment.size ?? null,
+            }
+          : null,
+      });
+      continue;
+    }
+    if (block.type === 'tool-call') {
+      blocks.push({
+        type: 'tool-call',
+        id: block.id,
+        name: block.name,
+        arguments: typeof block.arguments === 'string' ? block.arguments : stableStringify(block.arguments ?? {}),
+      });
+      continue;
+    }
+    blocks.push(rawBlock);
+  }
+  return blocks;
+}
+
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => (item === undefined ? 'null' : stableStringify(item))).join(',')}]`;
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableStringify(v)}`).join(',')}}`;
 }
 
 function renderMessageContent(

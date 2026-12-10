@@ -4,7 +4,7 @@ import { execCliFile, spawnCli } from '../cli/cli-spawn.js';
 import { LineRpcChannel, TailRingBuffer, type JsonRpcMessage } from '../cli/line-rpc.js';
 import type { DiscoveredCliModel, DiscoveredReasoningEffort } from '../shared/types.js';
 import { classifyCliFailureCode, type GenerateOptions } from './dsh-llm-types.js';
-import { asRecord, extractFirstLine, pickPositiveInt, pickStr, terminateChildProcess, type CliProbeResult } from './driver-types.js';
+import { asRecord, extractFirstLine, pickPositiveInt, pickStr, terminateChildProcess, type CliProbeResult, type DriverTurnContext } from './driver-types.js';
 import { createStopSequenceFilter, serializeGenerateOptions } from './prompt-serializer.js';
 import type { StreamChunkChannel } from './stream-emitter.js';
 
@@ -187,6 +187,7 @@ export async function runCodexStreamTurn(
   binPath: string | undefined,
   timeoutMs: number,
   emitter: StreamChunkChannel,
+  _turnContext?: DriverTurnContext,
 ): Promise<void> {
   if (options.signal?.aborted) {
     emitter.finishAborted('Request aborted before starting Codex turn');

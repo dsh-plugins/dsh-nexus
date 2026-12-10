@@ -6,7 +6,7 @@ import { execCliFile, spawnCli } from '../cli/cli-spawn.js';
 import { TailRingBuffer } from '../cli/line-rpc.js';
 import type { DiscoveredCliModel } from '../shared/types.js';
 import { classifyCliFailureCode, type GenerateOptions } from './dsh-llm-types.js';
-import { asRecord, extractFirstLine, pickPositiveInt, pickStr, terminateChildProcess, type CliProbeResult } from './driver-types.js';
+import { asRecord, extractFirstLine, pickPositiveInt, pickStr, terminateChildProcess, type CliProbeResult, type DriverTurnContext } from './driver-types.js';
 import { createStopSequenceFilter, serializeGenerateOptions } from './prompt-serializer.js';
 import type { StreamChunkChannel } from './stream-emitter.js';
 
@@ -215,6 +215,7 @@ export async function runClaudeStreamTurn(
   binPath: string | undefined,
   timeoutMs: number,
   emitter: StreamChunkChannel,
+  _turnContext?: DriverTurnContext,
 ): Promise<void> {
   if (options.signal?.aborted) {
     emitter.finishAborted('Request aborted before starting Claude turn');

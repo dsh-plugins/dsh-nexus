@@ -10,7 +10,7 @@ import {
   type DiscoveredReasoningEffort,
 } from '../shared/types.js';
 import { classifyCliFailureCode, type GenerateOptions } from './dsh-llm-types.js';
-import { asRecord, extractFirstLine, pickStr, terminateChildProcess, type CliProbeResult } from './driver-types.js';
+import { asRecord, extractFirstLine, pickStr, terminateChildProcess, type CliProbeResult, type DriverTurnContext } from './driver-types.js';
 import { createStopSequenceFilter, serializeGenerateOptions } from './prompt-serializer.js';
 import type { StreamChunkChannel } from './stream-emitter.js';
 
@@ -225,6 +225,7 @@ export async function runAgyStreamTurn(
   envJson: string | undefined,
   timeoutMs: number,
   emitter: StreamChunkChannel,
+  _turnContext?: DriverTurnContext,
 ): Promise<void> {
   if (options.signal?.aborted) {
     emitter.finishAborted('Request aborted before starting Antigravity turn');

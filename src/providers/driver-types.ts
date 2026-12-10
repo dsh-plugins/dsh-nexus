@@ -1,5 +1,10 @@
 import type { ChildProcess } from 'node:child_process';
 import type { DiscoveredCliModel } from '../shared/types.js';
+import type { CliSessionManager } from './session-manager.js';
+
+export interface DriverTurnContext {
+  readonly sessionManager?: CliSessionManager;
+}
 
 export interface CliProbeResult {
   readonly installed: boolean;
