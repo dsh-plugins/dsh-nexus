@@ -589,12 +589,19 @@ test('parseAgyUsagePayload rejects non-zero exit code, signal termination, non-u
   assert.equal(nonUsageJson.status, 'unavailable');
   assert.equal(nonUsageJson.groups.length, 0);
 
-  // Overlong stderr is truncated within 300 chars
+  // Overlong stderr is truncated within 300 chars and JSON-quoted secrets are redacted
   const longMessage = sanitizeQuotaErrorMessage(`fatal: ${'x'.repeat(500)} token=secret_val`);
   assert.ok(longMessage.length <= 300);
   assert.doesNotMatch(longMessage, /secret_val/);
 
-  // Non-zero / signaled failure must NOT be cached by ProviderQuotaService
+  const jsonSecretMsg = sanitizeQuotaErrorMessage(
+    '{"error":"denied","access_token":"tok_json_secret_999","password":"pw_json_secret_888"}',
+  );
+  assert.doesNotMatch(jsonSecretMsg, /tok_json_secret_999|pw_json_secret_888/);
+  assert.match(jsonSecretMsg, /"access_token":\[REDACTED\]/);
+  assert.match(jsonSecretMsg, /"password":\[REDACTED\]/);
+
+  // Non-zero, signaled, and auth_required failures must NOT be cached by ProviderQuotaService
   let calls = 0;
   const service = new ProviderQuotaService({
     cacheTtlMs: 60_000,
@@ -607,6 +614,9 @@ test('parseAgyUsagePayload rejects non-zero exit code, signal termination, non-u
         if (calls === 2) {
           return { stdout: validUsageStdout, stderr: '', exitCode: null, signal: 'SIGTERM' };
         }
+        if (calls === 3) {
+          return { stdout: '', stderr: 'Error: authentication required', exitCode: 1, signal: null };
+        }
         return { stdout: validUsageStdout, stderr: '', exitCode: 0, signal: null };
       },
     },
@@ -617,8 +627,10 @@ test('parseAgyUsagePayload rejects non-zero exit code, signal termination, non-u
   const second = await service.getProviderQuota('agy');
   assert.equal(second.status, 'error');
   const third = await service.getProviderQuota('agy');
-  assert.equal(third.status, 'ok');
-  assert.equal(calls, 3);
+  assert.equal(third.status, 'auth_required');
+  const fourth = await service.getProviderQuota('agy');
+  assert.equal(fourth.status, 'ok');
+  assert.equal(calls, 4);
 });
 
 test('executeAgyUsageCli destroys stdio pipes cleanly on timeout without hanging', async () => {

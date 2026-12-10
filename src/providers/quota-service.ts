@@ -181,6 +181,7 @@ export class ProviderQuotaService {
       const invalidatedAt = this.kindInvalidatedAt.get(kind) ?? 0;
       if (
         snapshot.status !== 'error'
+        && snapshot.status !== 'auth_required'
         && this.latestGeneration.get(cacheKey) === generation
         && generation > invalidatedAt
       ) {
@@ -491,7 +492,7 @@ export function parseAgyUsagePayload(
   const commandData = asRecord(commandRec.data);
   const statusText = `${pickStr(payload.status) ?? ''} ${pickStr(payload.error, commandData.error) ?? ''}`;
 
-  if (AUTH_ERROR_RE.test(stderr) || AUTH_ERROR_RE.test(stdout) || AUTH_ERROR_RE.test(statusText)) {
+  if (!signal && (AUTH_ERROR_RE.test(stderr) || AUTH_ERROR_RE.test(stdout) || AUTH_ERROR_RE.test(statusText))) {
     return {
       providerId: 'agy-cli',
       kind: 'agy',
@@ -1011,8 +1012,8 @@ export function sanitizeQuotaErrorMessage(
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [REDACTED]')
     .replace(/([a-z][a-z0-9+.-]*:\/\/)([^@\s/]+)@/gi, '$1[REDACTED]@')
     .replace(
-      /\b(api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|token|secret|password|passwd)(\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s,&;'"}\]]+)/gi,
-      '$1$2[REDACTED]',
+      /(["']?)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|token|secret|password|passwd)\b\1(\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s,&;'"}\]]+)/gi,
+      '$1$2$1$3[REDACTED]',
     )
     .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,})\b/g, '[REDACTED]')
     .replace(/\s+/g, ' ')
