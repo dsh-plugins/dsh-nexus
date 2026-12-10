@@ -33,13 +33,17 @@ export class LineRpcChannel {
     this.rl.on('line', (line) => {
       const trimmed = line.trim();
       if (!trimmed) return;
-      let parsed: JsonRpcMessage;
+      let raw: unknown;
       try {
-        parsed = JSON.parse(trimmed) as JsonRpcMessage;
+        raw = JSON.parse(trimmed);
       } catch (err) {
         this.onParseError(err instanceof Error ? err : new Error(String(err)), trimmed);
         return;
       }
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return;
+      }
+      const parsed = raw as JsonRpcMessage;
       if (parsed.id !== undefined && parsed.method === undefined) {
         const entry = this.pending.get(parsed.id);
         if (entry) {

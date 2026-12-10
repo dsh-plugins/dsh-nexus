@@ -13,9 +13,16 @@ export interface ExtractedSystemAndMessages {
   readonly hasTools: boolean;
 }
 
+export interface AssistantToolCallSummary {
+  readonly id: string;
+  readonly name: string;
+  readonly arguments: string;
+}
+
 export interface AssistantMessageSummary {
   readonly text: string;
   readonly toolCallIds: readonly string[];
+  readonly toolCalls?: readonly AssistantToolCallSummary[];
 }
 
 const TOOL_BRIDGE_SYSTEM_DIRECTIVE = [
@@ -149,27 +156,48 @@ export function getToolMessageCallId(msg: RequestMessage): string {
   );
 }
 
+export function normalizeToolCallArguments(raw: unknown): string {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return '{}';
+    try {
+      return stableStringify(JSON.parse(trimmed));
+    } catch {
+      return trimmed;
+    }
+  }
+  return stableStringify(raw ?? {});
+}
+
 export function extractAssistantSummaryFromMessage(msg: RequestMessage): AssistantMessageSummary {
   if (typeof msg.content === 'string') {
-    return { text: msg.content.trim(), toolCallIds: [] };
+    return { text: msg.content.trim(), toolCallIds: [], toolCalls: [] };
   }
   if (!Array.isArray(msg.content)) {
-    return { text: '', toolCallIds: [] };
+    return { text: '', toolCallIds: [], toolCalls: [] };
   }
   const textParts: string[] = [];
   const toolCallIds: string[] = [];
+  const toolCalls: AssistantToolCallSummary[] = [];
   for (const rawBlock of msg.content) {
     if (!rawBlock || typeof rawBlock !== 'object') continue;
     const block = rawBlock as KnownContentBlock;
     if (block.type === 'text' && typeof block.text === 'string' && block.text.length > 0) {
       textParts.push(block.text);
     } else if (block.type === 'tool-call' && typeof block.id === 'string' && block.id.trim()) {
-      toolCallIds.push(block.id.trim());
+      const id = block.id.trim();
+      toolCallIds.push(id);
+      toolCalls.push({
+        id,
+        name: typeof block.name === 'string' ? block.name.trim() : '',
+        arguments: normalizeToolCallArguments(block.arguments),
+      });
     }
   }
   return {
     text: textParts.join('\n').trim(),
     toolCallIds,
+    toolCalls,
   };
 }
 

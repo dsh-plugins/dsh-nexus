@@ -1,15 +1,17 @@
 import type { CliKind } from '../shared/types.js';
-import type { GenerateOptions, RequestMessage } from './dsh-llm-types.js';
+import { createLlmFailureError, type GenerateOptions, type RequestMessage } from './dsh-llm-types.js';
 import {
   computeMessageFingerprints,
   extractAssistantSummaryFromMessage,
   extractSystemAndMessages,
   getToolMessageCallId,
+  normalizeToolCallArguments,
   type AssistantMessageSummary,
 } from './prompt-serializer.js';
 
 export const DEFAULT_MAX_HOT_SESSIONS = 6;
 export const DEFAULT_SESSION_IDLE_TTL_MS = 10 * 60_000;
+export const DEFAULT_AWAITING_TOOL_IDLE_TTL_MS = 60 * 60_000;
 const DEFAULT_SWEEP_INTERVAL_MS = 60_000;
 
 export interface ManagedCliSession {
@@ -58,6 +60,7 @@ export type ContinuationPlan =
   | {
       readonly kind: 'tool-resume';
       readonly toolMessages: readonly RequestMessage[];
+      readonly trailingMessages: readonly RequestMessage[];
       readonly deltaMessages: readonly RequestMessage[];
       readonly nextCommittedPrefix: readonly string[];
     };
@@ -120,6 +123,11 @@ export function planSessionContinuation(params: {
 
   let cursor = prevLen;
   const nextMsg = params.nonSystemMessages[cursor];
+  const expectedHasAssistantOutput = Boolean(
+    existing.lastAssistantOutput
+    && (normalizeComparableText(existing.lastAssistantOutput.text).length > 0
+      || existing.lastAssistantOutput.toolCallIds.length > 0),
+  );
 
   if (nextMsg?.role === 'assistant') {
     if (!existing.lastAssistantOutput) {
@@ -148,6 +156,13 @@ export function planSessionContinuation(params: {
       deltaMessages: params.nonSystemMessages,
       nextCommittedPrefix: fingerprints,
     };
+  } else if (expectedHasAssistantOutput) {
+    return {
+      kind: 'rebuild',
+      reason: 'assistant_edited',
+      deltaMessages: params.nonSystemMessages,
+      nextCommittedPrefix: fingerprints,
+    };
   }
 
   const remaining = params.nonSystemMessages.slice(cursor);
@@ -171,6 +186,7 @@ export function planSessionContinuation(params: {
       if (callId) seenToolIds.add(callId);
       idx += 1;
     }
+    const trailingMessages = remaining.slice(idx);
 
     const expectedSet = new Set(existing.awaitingToolCallIds);
     const allExpectedPresent =
@@ -190,6 +206,7 @@ export function planSessionContinuation(params: {
     return {
       kind: 'tool-resume',
       toolMessages,
+      trailingMessages,
       deltaMessages: remaining,
       nextCommittedPrefix: fingerprints,
     };
@@ -218,13 +235,35 @@ function assistantSummaryMatches(
       return false;
     }
   }
+  if (expected.toolCalls && observed.toolCalls) {
+    if (expected.toolCalls.length !== observed.toolCalls.length) {
+      return false;
+    }
+    for (let i = 0; i < expected.toolCalls.length; i += 1) {
+      const exp = expected.toolCalls[i];
+      const obs = observed.toolCalls[i];
+      if (
+        exp.id !== obs.id
+        || exp.name !== obs.name
+        || normalizeToolCallArguments(exp.arguments) !== normalizeToolCallArguments(obs.arguments)
+      ) {
+        return false;
+      }
+    }
+  }
   return normalizeComparableText(expected.text) === normalizeComparableText(observed.text);
+}
+
+export interface FailedToolBatchInfo {
+  readonly callIds: readonly string[];
+  readonly reason: string;
 }
 
 export interface SessionTurnOutcome {
   readonly keepSession: boolean;
   readonly assistantOutput?: AssistantMessageSummary;
   readonly awaitingToolCallIds?: readonly string[];
+  readonly failedToolBatch?: FailedToolBatchInfo;
 }
 
 export interface RunWithSessionParams<TSession extends ManagedCliSession> {
@@ -239,6 +278,7 @@ export interface RunWithSessionParams<TSession extends ManagedCliSession> {
     readonly rebuildReason?: SessionRebuildReason;
     readonly deltaMessages: readonly RequestMessage[];
     readonly toolMessages: readonly RequestMessage[];
+    readonly trailingMessages: readonly RequestMessage[];
     readonly nonSystemMessages: readonly RequestMessage[];
     readonly systemPrompt: string;
     readonly hasTools: boolean;
@@ -249,6 +289,7 @@ export interface RunWithSessionParams<TSession extends ManagedCliSession> {
 export interface CliSessionManagerOptions {
   readonly maxSessions?: number;
   readonly idleTtlMs?: number;
+  readonly awaitingToolIdleTtlMs?: number;
   readonly sweepIntervalMs?: number;
   readonly now?: () => number;
 }
@@ -272,11 +313,18 @@ interface SessionPoolEntry {
   inFlight: boolean;
 }
 
+interface FailedToolBatchRecord {
+  readonly callIds: ReadonlySet<string>;
+  readonly reason: string;
+}
+
 export class CliSessionManager {
   private readonly maxSessions: number;
   private readonly idleTtlMs: number;
+  private readonly awaitingToolIdleTtlMs: number;
   private readonly now: () => number;
   private readonly entries = new Map<string, SessionPoolEntry>();
+  private readonly failedToolBatches = new Map<string, FailedToolBatchRecord>();
   private readonly locks = new Map<string, Promise<void>>();
   private sweepTimer: NodeJS.Timeout | undefined;
   private disposed = false;
@@ -291,6 +339,10 @@ export class CliSessionManager {
   constructor(options: CliSessionManagerOptions = {}) {
     this.maxSessions = Math.max(1, options.maxSessions ?? DEFAULT_MAX_HOT_SESSIONS);
     this.idleTtlMs = Math.max(1_000, options.idleTtlMs ?? DEFAULT_SESSION_IDLE_TTL_MS);
+    this.awaitingToolIdleTtlMs = Math.max(
+      this.idleTtlMs,
+      options.awaitingToolIdleTtlMs ?? DEFAULT_AWAITING_TOOL_IDLE_TTL_MS,
+    );
     this.now = options.now ?? (() => Date.now());
 
     const interval = Math.max(
@@ -320,7 +372,10 @@ export class CliSessionManager {
   async runWithSession<TSession extends ManagedCliSession>(
     params: RunWithSessionParams<TSession>,
   ): Promise<void> {
-    if (this.disposed || CliSessionManager.shouldIsolate(params.options)) {
+    if (this.disposed) {
+      throw createDisposedError();
+    }
+    if (CliSessionManager.shouldIsolate(params.options)) {
       this.isolatedRuns += 1;
       await params.runEphemeral();
       return;
@@ -331,9 +386,7 @@ export class CliSessionManager {
 
     await this.withKeyLock(key, params.options.signal, async () => {
       if (this.disposed) {
-        this.isolatedRuns += 1;
-        await params.runEphemeral();
-        return;
+        throw createDisposedError();
       }
 
       const { systemPrompt, nonSystemMessages, hasTools } = extractSystemAndMessages(params.options, {
@@ -341,7 +394,34 @@ export class CliSessionManager {
       });
       const fingerprints = computeMessageFingerprints(nonSystemMessages);
 
-      const existingEntry = this.entries.get(key);
+      let existingEntry = this.entries.get(key);
+      if (
+        existingEntry
+        && existingEntry.commitState.awaitingToolCallIds.length > 0
+        && !existingEntry.session.isAlive()
+      ) {
+        this.recordFailedToolBatch(
+          key,
+          existingEntry.commitState.awaitingToolCallIds,
+          'CLI session exited while awaiting tool results',
+        );
+        this.entries.delete(key);
+        await safeDispose(existingEntry.session);
+        existingEntry = undefined;
+      }
+
+      const failedBatch = this.failedToolBatches.get(key);
+      if (failedBatch) {
+        this.failedToolBatches.delete(key);
+        if (matchesPendingFailedToolBatch(nonSystemMessages, failedBatch.callIds)) {
+          if (existingEntry) {
+            this.entries.delete(key);
+            await safeDispose(existingEntry.session);
+          }
+          throw createLlmFailureError('TRANSPORT', failedBatch.reason);
+        }
+      }
+
       const plan = planSessionContinuation({
         existing: existingEntry
           ? {
@@ -384,6 +464,10 @@ export class CliSessionManager {
         }
         await this.evictIfNeeded(key);
         session = await params.createSession();
+        if (this.disposed) {
+          await safeDispose(session);
+          throw createDisposedError();
+        }
         mode = 'cold';
         this.entries.set(key, {
           session,
@@ -407,6 +491,7 @@ export class CliSessionManager {
           ...(rebuildReason ? { rebuildReason } : {}),
           deltaMessages: plan.deltaMessages,
           toolMessages: plan.kind === 'tool-resume' ? plan.toolMessages : [],
+          trailingMessages: plan.kind === 'tool-resume' ? plan.trailingMessages : [],
           nonSystemMessages,
           systemPrompt,
           hasTools,
@@ -437,6 +522,17 @@ export class CliSessionManager {
         activeEntry.lastUsedAt = this.now();
         await this.evictIfNeeded(key);
       } else {
+        if (!this.disposed) {
+          if (outcome?.failedToolBatch && outcome.failedToolBatch.callIds.length > 0) {
+            this.recordFailedToolBatch(key, outcome.failedToolBatch.callIds, outcome.failedToolBatch.reason);
+          } else if (outcome?.awaitingToolCallIds && outcome.awaitingToolCallIds.length > 0) {
+            this.recordFailedToolBatch(
+              key,
+              outcome.awaitingToolCallIds,
+              'CLI session terminated before tool results could be resumed',
+            );
+          }
+        }
         if (this.entries.get(key)?.session === session) {
           this.entries.delete(key);
         }
@@ -453,6 +549,13 @@ export class CliSessionManager {
     const victims: ManagedCliSession[] = [];
     for (const [key, entry] of this.entries.entries()) {
       if (entry.session.kind === kind) {
+        if (entry.commitState.awaitingToolCallIds.length > 0) {
+          this.recordFailedToolBatch(
+            key,
+            entry.commitState.awaitingToolCallIds,
+            'CLI session was invalidated while awaiting tool results',
+          );
+        }
         this.entries.delete(key);
         victims.push(entry.session);
       }
@@ -464,16 +567,39 @@ export class CliSessionManager {
     const key = CliSessionManager.makeSessionKey(providerId, sessionId);
     const entry = this.entries.get(key);
     if (!entry) return;
+    if (entry.commitState.awaitingToolCallIds.length > 0) {
+      this.recordFailedToolBatch(
+        key,
+        entry.commitState.awaitingToolCallIds,
+        'CLI session was invalidated while awaiting tool results',
+      );
+    }
     this.entries.delete(key);
     await safeDispose(entry.session);
   }
 
   async sweepIdleSessions(): Promise<number> {
-    const cutoff = this.now() - this.idleTtlMs;
+    const now = this.now();
+    const idleCutoff = now - this.idleTtlMs;
+    const awaitingCutoff = now - this.awaitingToolIdleTtlMs;
     const victims: ManagedCliSession[] = [];
     for (const [key, entry] of this.entries.entries()) {
       if (entry.inFlight) continue;
-      if (!entry.session.isAlive() || entry.lastUsedAt <= cutoff) {
+      const isAwaitingTools = entry.commitState.awaitingToolCallIds.length > 0;
+      const isDead = !entry.session.isAlive();
+      const isExpired = isAwaitingTools
+        ? entry.lastUsedAt <= awaitingCutoff
+        : entry.lastUsedAt <= idleCutoff;
+      if (isDead || isExpired) {
+        if (isAwaitingTools) {
+          this.recordFailedToolBatch(
+            key,
+            entry.commitState.awaitingToolCallIds,
+            isDead
+              ? 'CLI session exited while awaiting tool results'
+              : 'Suspended CLI session expired while awaiting tool results',
+          );
+        }
         this.entries.delete(key);
         victims.push(entry.session);
       }
@@ -492,6 +618,7 @@ export class CliSessionManager {
       clearInterval(this.sweepTimer);
       this.sweepTimer = undefined;
     }
+    this.failedToolBatches.clear();
     const all = [...this.entries.values()].map((entry) => entry.session);
     this.entries.clear();
     await Promise.all(all.map((session) => safeDispose(session)));
@@ -517,6 +644,15 @@ export class CliSessionManager {
     };
   }
 
+  private recordFailedToolBatch(key: string, callIds: readonly string[], reason: string): void {
+    const cleaned = callIds.map((id) => id.trim()).filter(Boolean);
+    if (cleaned.length === 0) return;
+    this.failedToolBatches.set(key, {
+      callIds: new Set(cleaned),
+      reason,
+    });
+  }
+
   private async evictIfNeeded(protectedKey?: string): Promise<void> {
     if (this.entries.size < this.maxSessions && protectedKey !== undefined && !this.entries.has(protectedKey)) {
       return;
@@ -530,7 +666,9 @@ export class CliSessionManager {
       let oldestKey: string | undefined;
       let oldestTime = Infinity;
       for (const [key, entry] of this.entries.entries()) {
-        if (key === protectedKey || entry.inFlight) continue;
+        if (key === protectedKey || entry.inFlight || entry.commitState.awaitingToolCallIds.length > 0) {
+          continue;
+        }
         if (entry.lastUsedAt < oldestTime) {
           oldestTime = entry.lastUsedAt;
           oldestKey = key;
@@ -594,6 +732,35 @@ async function safeDispose(session: ManagedCliSession): Promise<void> {
   } catch {
     // ignore disposal errors during teardown
   }
+}
+
+function matchesPendingFailedToolBatch(
+  nonSystemMessages: readonly RequestMessage[],
+  failedCallIds: ReadonlySet<string>,
+): boolean {
+  if (failedCallIds.size === 0 || nonSystemMessages.length === 0) return false;
+  let lastAssistantIdx = -1;
+  for (let i = nonSystemMessages.length - 1; i >= 0; i -= 1) {
+    if (nonSystemMessages[i].role === 'assistant') {
+      lastAssistantIdx = i;
+      break;
+    }
+  }
+  for (let i = lastAssistantIdx + 1; i < nonSystemMessages.length; i += 1) {
+    const msg = nonSystemMessages[i];
+    if (msg.role !== 'tool') continue;
+    const callId = getToolMessageCallId(msg);
+    if (callId && failedCallIds.has(callId)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function createDisposedError(): Error {
+  const err = new Error('CLI session manager has been disposed');
+  err.name = 'AbortError';
+  return err;
 }
 
 function createAbortError(): Error {

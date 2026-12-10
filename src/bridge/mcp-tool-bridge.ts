@@ -47,6 +47,7 @@ interface HeldCallResponder {
 interface PendingDeferredCall {
   readonly call: CapturedToolCall;
   readonly resolve: (payload: McpToolCallResultPayload) => void;
+  cleanup?: () => void;
   disconnected: boolean;
   settled: boolean;
 }
@@ -338,6 +339,7 @@ export class BridgeToolServer {
       return false;
     }
     pending.settled = true;
+    pending.cleanup?.();
     this.pendingDeferredCalls.delete(callId);
     if (pending.disconnected) {
       return false;
@@ -351,6 +353,7 @@ export class BridgeToolServer {
       this.pendingDeferredCalls.delete(callId);
       if (pending.settled) continue;
       pending.settled = true;
+      pending.cleanup?.();
       if (!pending.disconnected) {
         pending.resolve({
           content: [{ type: 'text', text: `[dsh-nexus] ${reason}` }],
@@ -635,6 +638,23 @@ export class BridgeToolServer {
           };
         }
 
+        const existingPending = this.pendingDeferredCalls.get(call.id);
+        if (existingPending && !existingPending.settled && !existingPending.disconnected) {
+          return {
+            jsonrpc: '2.0',
+            id: id ?? null,
+            result: {
+              content: [
+                {
+                  type: 'text',
+                  text: `[dsh-nexus] Duplicate in-flight tool call id "${call.id}" rejected.`,
+                },
+              ],
+              isError: true,
+            },
+          };
+        }
+
         const resultPayload = await new Promise<McpToolCallResultPayload>((resolvePayload) => {
           const pending: PendingDeferredCall = {
             call,
@@ -648,12 +668,20 @@ export class BridgeToolServer {
             if (pending.settled || res?.writableEnded) return;
             pending.disconnected = true;
             pending.settled = true;
-            this.pendingDeferredCalls.delete(call.id);
+            const isCurrent = this.pendingDeferredCalls.get(call.id) === pending;
+            if (isCurrent) {
+              this.pendingDeferredCalls.delete(call.id);
+            }
             resolvePayload({
               content: [{ type: 'text', text: '[dsh-nexus] MCP client disconnected before tool result.' }],
               isError: true,
             });
-            this.onClientDisconnect?.(call.id);
+            if (isCurrent) {
+              this.onClientDisconnect?.(call.id);
+            }
+          };
+          pending.cleanup = () => {
+            res?.removeListener('close', onClose);
           };
           res?.once('close', onClose);
 

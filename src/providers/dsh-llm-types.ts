@@ -236,7 +236,7 @@ export interface LlmAdapterLike {
     provider: string,
     model: string,
     image: { width: number; height: number; bytes: number },
-  ): { width: number; height: number; maxImageBytes: number; imageTargetBytes: number };
+  ): { width: number; height: number; maxBytes: number; maxImageBytes: number; imageTargetBytes: number };
   listModels(provider: string): Promise<readonly LlmModelInfo[]>;
   resolveModel(provider: string, model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo>;
   prepareCall(provider: string, model: string, signal?: AbortSignal): Promise<PreparedAdapterCall>;
@@ -283,6 +283,20 @@ export function createLlmFailureError(
     writable: true,
   });
   return err;
+}
+
+export function isLlmFailureError(
+  err: unknown,
+): err is Error & { code: string; failure: LlmFailure } {
+  if (!(err instanceof Error)) return false;
+  const rec = err as unknown as Record<string, unknown>;
+  const failure = rec.failure as Record<string, unknown> | undefined;
+  return (
+    typeof rec.code === 'string'
+    && Boolean(failure)
+    && typeof failure?.code === 'string'
+    && typeof failure?.message === 'string'
+  );
 }
 
 export function classifyCliFailureCode(detail: string): { code: string; message: string } {
