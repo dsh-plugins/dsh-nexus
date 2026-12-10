@@ -8,7 +8,7 @@ import test from 'node:test';
 import { BridgeToolServer } from '../src/bridge/mcp-tool-bridge.js';
 import { LineRpcChannel, type JsonRpcMessage } from '../src/cli/line-rpc.js';
 import { ConfigStore } from '../src/host/config-store.js';
-import { runAgyStreamTurn } from '../src/providers/agy-driver.js';
+import { planAgyModelSelection, runAgyStreamTurn } from '../src/providers/agy-driver.js';
 import { runClaudeStreamTurn } from '../src/providers/claude-driver.js';
 import { CliProviderRegistry } from '../src/providers/cli-llm-adapter.js';
 import { runCodexStreamTurn } from '../src/providers/codex-driver.js';
@@ -269,6 +269,30 @@ test('[P1-M7] loadImageBlock rejects images over maxBytes across all sources and
       ],
       isError: false,
     });
+
+    // Rejected non-offloaded tool image (e.g. oversized) emits text placeholder in-place instead of vanishing
+    const oversizedParsed = parseToolResultMessage({
+      role: 'tool',
+      source: { callId: 'c_oversized_img' },
+      isError: false,
+      content: [
+        { type: 'text', text: 'Caption A' },
+        { type: 'image', attachment: { attachmentId: 'img_big', filename: 'huge.png', mediaType: 'image/png' } },
+        { type: 'text', text: 'Caption B' },
+      ],
+    });
+    const codexPlaceholderResp = toCodexDynamicToolResponse(oversizedParsed, [undefined]);
+    assert.equal(codexPlaceholderResp.contentItems.length, 1);
+    assert.equal(codexPlaceholderResp.contentItems[0].type, 'inputText');
+    assert.equal(
+      (codexPlaceholderResp.contentItems[0] as { type: 'inputText'; text: string }).text,
+      'Caption A\n[Image attachment: huge.png (image/png)]\nCaption B',
+    );
+    const mcpPlaceholderResp = toMcpToolResultPayload(oversizedParsed, [undefined]);
+    assert.deepEqual(mcpPlaceholderResp, {
+      content: [{ type: 'text', text: 'Caption A\n[Image attachment: huge.png (image/png)]\nCaption B' }],
+      isError: false,
+    });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -345,9 +369,9 @@ test('[P0-1] CliSessionManager shields awaiting-tool sessions from LRU/normal TT
     assert.equal(swept2, 1);
     assert.equal(sessions[0].disposeCount(), 1);
 
-    // 5. Turn 1B arrives carrying the original tool result -> MUST fail with TRANSPORT and NEVER cold-restart
-    let coldRunsBefore = coldRuns;
-    await assert.rejects(
+    // 5. Turn 1B arrives carrying the original tool result -> MUST fail with TRANSPORT and NEVER cold-restart,
+    // including across identical automatic retries from DSH retry policy.
+    const failedResumeRequest = () =>
       manager.runWithSession({
         kind: 'codex',
         options: makeOptions(
@@ -370,13 +394,19 @@ test('[P0-1] CliSessionManager shields awaiting-tool sessions from LRU/normal TT
           throw new Error('runTurn must not be invoked for failed tool batch');
         },
         runEphemeral: async () => {},
-      }),
-      (err: unknown) => {
-        const rec = err as { code?: string };
-        return rec.code === 'TRANSPORT';
-      },
-    );
-    assert.equal(coldRuns, coldRunsBefore, 'failed tool batch must never trigger cold restart');
+      });
+
+    let coldRunsBefore = coldRuns;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await assert.rejects(
+        failedResumeRequest(),
+        (err: unknown) => {
+          const rec = err as { code?: string };
+          return rec.code === 'TRANSPORT';
+        },
+      );
+    }
+    assert.equal(coldRuns, coldRunsBefore, 'failed tool batch and its retries must never trigger cold restart');
 
     // 6. New ordinary user turn (not carrying failed toolCallId) clears any record and cold-starts cleanly
     await manager.runWithSession({
@@ -1280,4 +1310,35 @@ rl.on('line', async (line) => {
     await sessionManager.disposeAll();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('[P1-M4] planAgyModelSelection preserves legacy session/set_model when configOptions only has thought_level', () => {
+  const mixedSessionRes = {
+    models: {
+      currentModelId: 'model-a',
+      availableModels: [{ modelId: 'model-a' }, { modelId: 'model-b' }],
+    },
+    configOptions: [
+      {
+        id: 'thought_level',
+        category: 'thought_level',
+        name: 'Thinking',
+        type: 'select',
+        currentValue: 'low',
+        options: [
+          { value: 'low', name: 'Low' },
+          { value: 'high', name: 'High' },
+        ],
+      },
+    ],
+  };
+
+  assert.deepEqual(planAgyModelSelection(mixedSessionRes, 'model-b', 'high'), {
+    thoughtConfigId: 'thought_level',
+    effortValue: 'high',
+    legacySetModelId: 'model-b',
+  });
+  assert.deepEqual(planAgyModelSelection(mixedSessionRes, 'model-a', 'low'), {
+    thoughtConfigId: 'thought_level',
+  });
 });

@@ -763,13 +763,23 @@ export class AgyPersistentSession implements ManagedCliSession {
 
     if (normalized.mode === 'legacy') {
       const targetModel = normalized.targetModel;
-      if (!targetModel || targetModel === this.currentModel) {
+      const modelChanged = targetModel !== undefined && targetModel !== this.currentModel;
+      const thoughtConfig = normalized.thoughtConfig;
+      const effortChanged =
+        normalized.effectiveEffort !== undefined && normalized.effectiveEffort !== this.currentEffort;
+      if (!modelChanged && !effortChanged) {
         return true;
       }
-      return false;
+      if (modelChanged || !thoughtConfig) {
+        return false;
+      }
+      // Fall through to hot-switch thought_level via session/set_config_option while keeping legacy model.
     }
 
-    const { modelConfig, thoughtConfig, resolvedBaseModel, effectiveEffort } = normalized;
+    const modelConfig = normalized.mode === 'config' ? normalized.modelConfig : undefined;
+    const thoughtConfig = normalized.thoughtConfig;
+    const resolvedBaseModel = normalized.mode === 'config' ? normalized.resolvedBaseModel : undefined;
+    const effectiveEffort = normalized.effectiveEffort;
     const modelChanged = resolvedBaseModel !== undefined && resolvedBaseModel !== this.currentModel;
     const effortChanged = effectiveEffort !== undefined && effectiveEffort !== this.currentEffort;
 
@@ -2366,7 +2376,7 @@ export interface AgyModelSelectionPlan {
 type ResolvedAgyTargetSelection =
   | {
       readonly mode: 'config';
-      readonly modelConfig: ParsedAcpConfigOption | undefined;
+      readonly modelConfig: ParsedAcpConfigOption;
       readonly thoughtConfig: ParsedAcpConfigOption | undefined;
       readonly resolvedBaseModel: string | undefined;
       readonly effectiveEffort: string | undefined;
@@ -2375,6 +2385,8 @@ type ResolvedAgyTargetSelection =
       readonly mode: 'legacy';
       readonly targetModel: string | undefined;
       readonly currentModelId: string | undefined;
+      readonly thoughtConfig: ParsedAcpConfigOption | undefined;
+      readonly effectiveEffort: string | undefined;
     };
 
 function resolveAgyTargetSelection(
@@ -2409,16 +2421,6 @@ function resolveAgyTargetSelection(
     };
   }
 
-  if (modelConfig || thoughtConfig) {
-    return {
-      mode: 'config',
-      modelConfig,
-      thoughtConfig,
-      resolvedBaseModel: cleanModel,
-      effectiveEffort: cleanEffort,
-    };
-  }
-
   const modelsObj = asRecord(sessionRes.models);
   const availableModelsRaw = Array.isArray(modelsObj.availableModels) ? modelsObj.availableModels : [];
   const availableIds = new Set(
@@ -2429,12 +2431,12 @@ function resolveAgyTargetSelection(
   const currentModelId = pickStr(modelsObj.currentModelId, sessionRes.model, currentModelFallback);
 
   let targetLegacyModel: string | undefined;
-  if (cleanModel && cleanEffort) {
+  if (cleanModel && cleanEffort && !thoughtConfig) {
     const combined = `${cleanModel}-${cleanEffort}`;
     targetLegacyModel = availableIds.has(combined) ? combined : cleanModel;
   } else if (cleanModel) {
     targetLegacyModel = cleanModel;
-  } else if (cleanEffort && currentModelId) {
+  } else if (cleanEffort && !thoughtConfig && currentModelId) {
     const baseMatch = currentModelId.match(KNOWN_EFFORT_SUFFIX_RE);
     const currentBase = baseMatch ? baseMatch[1] : currentModelId;
     const combined = `${currentBase}-${cleanEffort}`;
@@ -2447,6 +2449,8 @@ function resolveAgyTargetSelection(
     mode: 'legacy',
     targetModel: targetLegacyModel,
     currentModelId,
+    thoughtConfig,
+    effectiveEffort: thoughtConfig ? cleanEffort : undefined,
   };
 }
 
@@ -2459,31 +2463,30 @@ export function planAgyModelSelection(
 
   if (resolved.mode === 'config') {
     const { modelConfig, thoughtConfig, resolvedBaseModel, effectiveEffort } = resolved;
-    if (modelConfig && modelConfig.options.length > 0) {
-      const modelStep =
-        resolvedBaseModel && resolvedBaseModel !== modelConfig.currentValue
-          ? { configId: modelConfig.id, value: resolvedBaseModel }
-          : undefined;
+    const modelStep =
+      resolvedBaseModel && resolvedBaseModel !== modelConfig.currentValue
+        ? { configId: modelConfig.id, value: resolvedBaseModel }
+        : undefined;
 
-      return {
-        ...(modelStep ? { modelConfigStep: modelStep } : {}),
-        ...(thoughtConfig ? { thoughtConfigId: thoughtConfig.id } : {}),
-        ...(effectiveEffort && effectiveEffort !== thoughtConfig?.currentValue ? { effortValue: effectiveEffort } : {}),
-      };
-    }
     return {
+      ...(modelStep ? { modelConfigStep: modelStep } : {}),
       ...(thoughtConfig ? { thoughtConfigId: thoughtConfig.id } : {}),
       ...(effectiveEffort && effectiveEffort !== thoughtConfig?.currentValue ? { effortValue: effectiveEffort } : {}),
     };
   }
 
-  if (
+  const legacySetModelId =
     resolved.targetModel
     && resolved.targetModel !== resolved.currentModelId
     && resolved.targetModel !== sessionRes.model
-  ) {
-    return { legacySetModelId: resolved.targetModel };
-  }
+      ? resolved.targetModel
+      : undefined;
 
-  return {};
+  return {
+    ...(resolved.thoughtConfig ? { thoughtConfigId: resolved.thoughtConfig.id } : {}),
+    ...(resolved.effectiveEffort && resolved.effectiveEffort !== resolved.thoughtConfig?.currentValue
+      ? { effortValue: resolved.effectiveEffort }
+      : {}),
+    ...(legacySetModelId ? { legacySetModelId } : {}),
+  };
 }

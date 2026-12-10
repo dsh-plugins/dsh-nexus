@@ -412,14 +412,16 @@ export class CliSessionManager {
 
       const failedBatch = this.failedToolBatches.get(key);
       if (failedBatch) {
-        this.failedToolBatches.delete(key);
         if (matchesPendingFailedToolBatch(nonSystemMessages, failedBatch.callIds)) {
+          // Keep the failure tombstone armed across DSH automatic retries of the
+          // exact same failed tool batch so retries cannot cold-restart tools.
           if (existingEntry) {
             this.entries.delete(key);
             await safeDispose(existingEntry.session);
           }
           throw createLlmFailureError('TRANSPORT', failedBatch.reason);
         }
+        this.failedToolBatches.delete(key);
       }
 
       const plan = planSessionContinuation({

@@ -278,7 +278,7 @@ rl.on('line', (line) => {
           setTimeout(() => {
             logEvent({ event: 'mock_abort_mcp_fetch', sessionId: currentSessionId });
             ac.abort();
-          }, 160);
+          }, 350);
           try {
             await callMcpTool(401, 'fetch_alpha', { key: 'disconnect' }, ac.signal);
           } catch {
@@ -702,7 +702,7 @@ test('Agy P2 fails fast without re-running tools when MCP disconnects, child exi
       const tempDir = newLog.cwd!;
 
       // Wait for mock to abort its pending MCP fetch
-      await new Promise((r) => setTimeout(r, 300));
+      await new Promise((r) => setTimeout(r, 500));
 
       const ch1b = new StreamChunkChannel();
       await runAgyStreamTurn(

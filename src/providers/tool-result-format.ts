@@ -1,6 +1,6 @@
 import type { McpToolCallResultPayload, McpToolResultContent } from '../bridge/mcp-tool-bridge.js';
 import type { ImageBlock, KnownContentBlock, RequestMessage, ToolSchema } from './dsh-llm-types.js';
-import type { MultimodalPart } from './image-loader.js';
+import { formatImagePlaceholder, type MultimodalPart } from './image-loader.js';
 import { getToolMessageCallId } from './prompt-serializer.js';
 
 export interface ResolvedImageData {
@@ -164,6 +164,8 @@ export function toCodexDynamicToolResponse(
           type: 'inputImage',
           imageUrl: `data:${img.mediaType};base64,${img.base64}`,
         });
+      } else if (!part.block.offloaded) {
+        pushTextItem(formatImagePlaceholder(part.block));
       }
     }
   } else {
@@ -235,6 +237,8 @@ export function toMcpToolResultPayload(
           data: img.base64,
           mimeType: img.mediaType,
         });
+      } else if (!part.block.offloaded) {
+        pushTextItem(formatImagePlaceholder(part.block));
       }
     }
   } else {
