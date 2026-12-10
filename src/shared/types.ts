@@ -180,3 +180,77 @@ export interface SmokeTestResponse {
   replyPreview?: string;
   error?: string;
 }
+
+export type QuotaStatus =
+  | 'ok'
+  | 'unsupported'
+  | 'unavailable'
+  | 'auth_required'
+  | 'error';
+
+export interface QuotaBucket {
+  id: string;
+  name: string;
+  description?: string;
+  window?: string;
+  windowDurationMins?: number;
+  remainingPercent: number;
+  usedPercent: number;
+  resetTime?: string;
+  resetsAtMs?: number;
+}
+
+export interface QuotaGroup {
+  id: string;
+  name: string;
+  description?: string;
+  buckets: QuotaBucket[];
+}
+
+export interface QuotaCreditsInfo {
+  unlimited?: boolean;
+  hasCredits?: boolean;
+  balance?: string;
+}
+
+export interface ProviderQuotaSnapshot {
+  providerId: CliProviderId;
+  kind: CliKind;
+  status: QuotaStatus;
+  message?: string;
+  plan?: string;
+  authType?: string;
+  credits?: QuotaCreditsInfo;
+  groups: QuotaGroup[];
+  fetchedAt: number;
+  cached?: boolean;
+}
+
+export interface NexusQuotaResponse {
+  providers: ProviderQuotaSnapshot[];
+  fetchedAt: number;
+}
+
+export interface ClaudeRateLimitWindowObservation {
+  id?: string;
+  name?: string;
+  window?: string;
+  windowDurationMins?: number;
+  utilization?: number;
+  usedPercent?: number;
+  remainingPercent?: number;
+  resetsAt?: number | string;
+}
+
+export interface ClaudeRateLimitObservation {
+  observedAt?: number;
+  status?: string;
+  message?: string;
+  rateLimitType?: string;
+  utilization?: number;
+  usedPercent?: number;
+  remainingPercent?: number;
+  resetsAt?: number | string;
+  windowDurationMins?: number;
+  unifiedWindows?: readonly ClaudeRateLimitWindowObservation[];
+}

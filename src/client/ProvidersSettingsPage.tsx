@@ -22,9 +22,11 @@ import {
   type DiscoveredCliModel,
   type NexusProvidersConfig,
   type NexusStatusResponse,
+  type ProviderQuotaSnapshot,
   type SmokeTestResponse,
 } from '../shared/types.js';
 import {
+  fetchNexusQuota,
   fetchNexusStatus,
   refreshNexusProviders,
   runSmokeTest,
@@ -186,6 +188,145 @@ const PAGE_CSS = `
   color: rgb(var(--danger-6, 217, 45, 32));
   word-break: break-word;
 }
+
+.dsh-nexus-quota {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background-color: var(--dsw-alias-bg-layer-1);
+  border: 0.5px solid var(--dsw-alias-border-l2);
+}
+
+.dsh-nexus-quota__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.dsh-nexus-quota__title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.dsh-nexus-quota__label {
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.dsh-nexus-quota__groups {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.dsh-nexus-quota__group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.dsh-nexus-quota__group-title {
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-primary);
+}
+
+.dsh-nexus-quota__bucket {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.dsh-nexus-quota__bucket-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.dsh-nexus-quota__bucket-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.dsh-nexus-quota__bucket-stats {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
+}
+
+.dsh-nexus-quota__pct {
+  font-weight: 600;
+}
+
+.dsh-nexus-quota__pct--high {
+  color: rgb(var(--success-6, 18, 183, 106));
+}
+
+.dsh-nexus-quota__pct--medium {
+  color: rgb(var(--warning-6, 247, 144, 9));
+}
+
+.dsh-nexus-quota__pct--low {
+  color: rgb(var(--danger-6, 217, 45, 32));
+}
+
+.dsh-nexus-quota__reset {
+  font-size: 11px;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.dsh-nexus-quota__bar {
+  position: relative;
+  height: 6px;
+  border-radius: 999px;
+  overflow: hidden;
+  background-color: var(--dsw-alias-bg-layer-2, rgba(128, 128, 128, 0.16));
+}
+
+.dsh-nexus-quota__bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 220ms ease;
+}
+
+.dsh-nexus-quota__bar-fill--high {
+  background-color: rgb(var(--success-6, 18, 183, 106));
+}
+
+.dsh-nexus-quota__bar-fill--medium {
+  background-color: rgb(var(--warning-6, 247, 144, 9));
+}
+
+.dsh-nexus-quota__bar-fill--low {
+  background-color: rgb(var(--danger-6, 217, 45, 32));
+}
+
+.dsh-nexus-quota__note {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-tertiary);
+  word-break: break-word;
+}
+
+.dsh-nexus-quota__note--warning {
+  color: rgb(var(--warning-6, 247, 144, 9));
+}
 `;
 
 interface FeedbackState {
@@ -200,7 +341,41 @@ interface ProviderTestState {
   result?: SmokeTestResponse;
 }
 
+interface ProviderQuotaUiState {
+  loading: boolean;
+  snapshot?: ProviderQuotaSnapshot;
+  error?: string;
+}
+
 const DEFAULT_EFFORT_SENTINEL = '__provider_default__';
+
+function getQuotaLevel(remainingPercent: number): 'high' | 'medium' | 'low' {
+  if (remainingPercent >= 50) return 'high';
+  if (remainingPercent >= 20) return 'medium';
+  return 'low';
+}
+
+function formatQuotaPercent(value: number): string {
+  const clamped = Math.max(0, Math.min(100, value));
+  return Number.isInteger(clamped) ? `${clamped}%` : `${clamped.toFixed(1)}%`;
+}
+
+function formatResetCountdown(resetsAtMs?: number, nowMs = Date.now()): string | undefined {
+  if (typeof resetsAtMs !== 'number' || !Number.isFinite(resetsAtMs)) return undefined;
+  const diffMs = resetsAtMs - nowMs;
+  if (diffMs <= 0) return '即将重置';
+  const totalMins = Math.ceil(diffMs / 60_000);
+  const days = Math.floor(totalMins / 1440);
+  const hours = Math.floor((totalMins % 1440) / 60);
+  const mins = totalMins % 60;
+  if (days > 0) {
+    return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+  }
+  if (hours > 0) {
+    return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+  }
+  return `${Math.max(1, mins)}m`;
+}
 
 export interface ProvidersSettingsPageProps {
   close?: () => void;
@@ -247,16 +422,80 @@ export function ProvidersSettingsPage(_props: ProvidersSettingsPageProps): React
   const [refreshing, setRefreshing] = React.useState(false);
   const [feedback, setFeedback] = React.useState<FeedbackState | null>(null);
   const [testStates, setTestStates] = React.useState<Partial<Record<CliProviderId, ProviderTestState>>>({});
+  const [quotaStates, setQuotaStates] = React.useState<Partial<Record<CliProviderId, ProviderQuotaUiState>>>({});
 
-  const applyServerStatus = React.useCallback((nextStatus: NexusStatusResponse, resetDraft: boolean) => {
-    setStatus(nextStatus);
-    setTestStates((prev) => deriveTestStates(nextStatus.providers, prev));
-    if (resetDraft) {
-      setDraft(nextStatus.config);
-      setTimeoutSecondsInput(String(Math.round(nextStatus.config.requestTimeoutMs / 1000)));
-      setDirty(false);
-    }
+  const mountedRef = React.useRef(true);
+  const quotaSeqRef = React.useRef<Partial<Record<CliProviderId, number>>>({});
+
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
   }, []);
+
+  const loadProviderQuota = React.useCallback((providerId: CliProviderId, refresh = false) => {
+    const seq = (quotaSeqRef.current[providerId] ?? 0) + 1;
+    quotaSeqRef.current[providerId] = seq;
+    setQuotaStates((prev) => ({
+      ...prev,
+      [providerId]: {
+        ...prev[providerId],
+        loading: true,
+        error: undefined,
+      },
+    }));
+
+    void fetchNexusQuota({ providerId, refresh })
+      .then((res) => {
+        if (!mountedRef.current || quotaSeqRef.current[providerId] !== seq) return;
+        const snapshot = res.providers.find((item) => item.providerId === providerId) ?? res.providers[0];
+        setQuotaStates((prev) => ({
+          ...prev,
+          [providerId]: {
+            loading: false,
+            snapshot,
+            error: undefined,
+          },
+        }));
+      })
+      .catch((err) => {
+        if (!mountedRef.current || quotaSeqRef.current[providerId] !== seq) return;
+        setQuotaStates((prev) => ({
+          ...prev,
+          [providerId]: {
+            ...prev[providerId],
+            loading: false,
+            error: err instanceof Error ? err.message : String(err),
+          },
+        }));
+      });
+  }, []);
+
+  const triggerAsyncQuotaLoads = React.useCallback(
+    (providersList: readonly CliProviderStatus[], refresh = false) => {
+      for (const provider of providersList) {
+        if (provider.installed) {
+          loadProviderQuota(provider.providerId, refresh);
+        }
+      }
+    },
+    [loadProviderQuota],
+  );
+
+  const applyServerStatus = React.useCallback(
+    (nextStatus: NexusStatusResponse, resetDraft: boolean) => {
+      setStatus(nextStatus);
+      setTestStates((prev) => deriveTestStates(nextStatus.providers, prev));
+      if (resetDraft) {
+        setDraft(nextStatus.config);
+        setTimeoutSecondsInput(String(Math.round(nextStatus.config.requestTimeoutMs / 1000)));
+        setDirty(false);
+      }
+      triggerAsyncQuotaLoads(nextStatus.providers, false);
+    },
+    [triggerAsyncQuotaLoads],
+  );
 
   const loadInitial = React.useCallback(async () => {
     setLoading(true);
@@ -463,6 +702,8 @@ export function ProvidersSettingsPage(_props: ProvidersSettingsPageProps): React
               const kind = provider.kind;
               const cfg = draft.providers[kind];
               const testState = testStates[provider.providerId];
+              const quotaState = quotaStates[provider.providerId];
+              const quotaSnapshot = quotaState?.snapshot;
               const selectedModel = provider.models.find((m) => m.id === testState?.modelId);
               const availableEfforts =
                 selectedModel?.reasoningEffortOptions
@@ -538,6 +779,105 @@ export function ProvidersSettingsPage(_props: ProvidersSettingsPageProps): React
 
                   {provider.error ? (
                     <div className="dsh-nexus-error-text">{provider.error}</div>
+                  ) : null}
+
+                  {provider.installed ? (
+                    <div className="dsh-nexus-quota" data-testid={`dsh-nexus-quota-${provider.providerId}`}>
+                      <div className="dsh-nexus-quota__header">
+                        <div className="dsh-nexus-quota__title-row">
+                          <span className="dsh-nexus-quota__label">账户配额</span>
+                          {quotaSnapshot?.plan ? (
+                            <Tag tone="info" size="sm">{quotaSnapshot.plan}</Tag>
+                          ) : null}
+                          {quotaSnapshot?.credits?.unlimited ? (
+                            <Tag tone="success" size="sm">无限额度</Tag>
+                          ) : quotaSnapshot?.credits?.balance ? (
+                            <Tag tone="outline" size="sm">余额 {quotaSnapshot.credits.balance}</Tag>
+                          ) : null}
+                          {quotaSnapshot?.status === 'unsupported' && quotaSnapshot.authType ? (
+                            <Tag tone="neutral" size="sm">{quotaSnapshot.authType}</Tag>
+                          ) : null}
+                          {quotaSnapshot?.status === 'auth_required' ? (
+                            <Tag tone="warning" size="sm">需要登录</Tag>
+                          ) : null}
+                        </div>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          loading={Boolean(quotaState?.loading)}
+                          icon={<Icon name="Refresh" size={12} />}
+                          onClick={() => loadProviderQuota(provider.providerId, true)}
+                        >
+                          刷新配额
+                        </Button>
+                      </div>
+
+                      {quotaState?.loading && !quotaSnapshot ? (
+                        <div className="dsh-nexus-quota__note">正在异步查询配额...</div>
+                      ) : quotaState?.error ? (
+                        <div className="dsh-nexus-error-text">配额查询失败：{quotaState.error}</div>
+                      ) : quotaSnapshot && quotaSnapshot.groups.length > 0 ? (
+                        <>
+                          <div className="dsh-nexus-quota__groups">
+                            {quotaSnapshot.groups.map((group) => (
+                              <div key={group.id} className="dsh-nexus-quota__group">
+                                <div className="dsh-nexus-quota__group-title">{group.name}</div>
+                                {group.buckets.map((bucket) => {
+                                  const level = getQuotaLevel(bucket.remainingPercent);
+                                  const countdown = formatResetCountdown(bucket.resetsAtMs);
+                                  const resetTooltip = bucket.resetsAtMs
+                                    ? new Date(bucket.resetsAtMs).toLocaleString()
+                                    : undefined;
+                                  return (
+                                    <div key={bucket.id} className="dsh-nexus-quota__bucket">
+                                      <div className="dsh-nexus-quota__bucket-row">
+                                        <span className="dsh-nexus-quota__bucket-name">
+                                          <span>{bucket.name}</span>
+                                          {bucket.window ? (
+                                            <Tag tone="quiet" size="sm">{bucket.window}</Tag>
+                                          ) : null}
+                                        </span>
+                                        <span className="dsh-nexus-quota__bucket-stats">
+                                          <span className={`dsh-nexus-quota__pct dsh-nexus-quota__pct--${level}`}>
+                                            剩余 {formatQuotaPercent(bucket.remainingPercent)}
+                                          </span>
+                                          {countdown ? (
+                                            <span className="dsh-nexus-quota__reset" title={resetTooltip}>
+                                              {countdown === '即将重置' ? countdown : `${countdown} 后重置`}
+                                            </span>
+                                          ) : null}
+                                        </span>
+                                      </div>
+                                      <div className="dsh-nexus-quota__bar">
+                                        <div
+                                          className={`dsh-nexus-quota__bar-fill dsh-nexus-quota__bar-fill--${level}`}
+                                          style={{ width: `${Math.max(0, Math.min(100, bucket.remainingPercent))}%` }}
+                                        />
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            ))}
+                          </div>
+                          {quotaSnapshot.message ? (
+                            <div className="dsh-nexus-quota__note">{quotaSnapshot.message}</div>
+                          ) : null}
+                        </>
+                      ) : quotaSnapshot ? (
+                        <div
+                          className={
+                            quotaSnapshot.status === 'error'
+                              ? 'dsh-nexus-error-text'
+                              : quotaSnapshot.status === 'auth_required'
+                                ? 'dsh-nexus-quota__note dsh-nexus-quota__note--warning'
+                                : 'dsh-nexus-quota__note'
+                          }
+                        >
+                          {quotaSnapshot.message || '暂无可展示的配额信息。'}
+                        </div>
+                      ) : null}
+                    </div>
                   ) : null}
 
                   {provider.installed && provider.models.length > 0 ? (
