@@ -22,6 +22,7 @@ import { CliSessionManager, type CliSessionManagerOptions } from './session-mana
 import {
   createLlmFailureError,
   type AdapterRegistrationHandle,
+  type AttachmentStoreLike,
   type GenerateOptions,
   type LlmAdapterLike,
   type LlmModelInfo,
@@ -29,9 +30,11 @@ import {
   type LlmReasoningEffortInfo,
   type LlmResolvedModelInfo,
   type LlmRuntimeLike,
+  type ModelModality,
   type PreparedAdapterCall,
   type StreamChunk,
 } from './dsh-llm-types.js';
+import { DEFAULT_IMAGE_MAX_BYTES, DEFAULT_IMAGE_MAX_DIMENSION } from './image-loader.js';
 import { StreamChunkChannel } from './stream-emitter.js';
 
 const DEFAULT_CACHE_TTL_MS = 5 * 60_000;
@@ -87,6 +90,8 @@ export interface CliProviderRegistryOptions {
   cacheTtlMs?: number;
   sessionManager?: CliSessionManager;
   sessionManagerOptions?: CliSessionManagerOptions;
+  getAttachments?: () => AttachmentStoreLike | undefined;
+  onClaudeRateLimit?: (event: Record<string, unknown>) => void;
   log?: { info?(msg: string): void; warn(msg: string): void; error(msg: string, err?: unknown): void };
 }
 
@@ -114,11 +119,12 @@ export class CliLlmAdapter implements LlmAdapterLike {
     _model: string,
     image: { width: number; height: number; bytes: number },
   ) {
+    const targetBytes = Math.min(Math.max(1, image.bytes), DEFAULT_IMAGE_MAX_BYTES);
     return {
-      width: image.width,
-      height: image.height,
-      maxImageBytes: image.bytes,
-      imageTargetBytes: image.bytes,
+      width: Math.min(Math.max(1, image.width), DEFAULT_IMAGE_MAX_DIMENSION),
+      height: Math.min(Math.max(1, image.height), DEFAULT_IMAGE_MAX_DIMENSION),
+      maxImageBytes: DEFAULT_IMAGE_MAX_BYTES,
+      imageTargetBytes: targetBytes,
     };
   }
 
@@ -140,7 +146,7 @@ export class CliLlmAdapter implements LlmAdapterLike {
         id,
         name,
         ...(model.description?.trim() ? { description: model.description.trim() } : {}),
-        inputModalities: ['text'],
+        inputModalities: resolveInputModalities(model, probe.supportsImageInput),
       });
     }
     return out;
@@ -162,7 +168,10 @@ export class CliLlmAdapter implements LlmAdapterLike {
 
     const probe = await raceSignal(this.registry.ensureProbed(entry.kind), signal);
     const matched = probe.models.find((m) => m.id === model);
-    return toResolvedModelInfo(entry.providerId, model, matched);
+    return toResolvedModelInfo(entry.providerId, model, matched, {
+      supportsImageInput: probe.supportsImageInput,
+      defaultContextWindow: probe.defaultContextWindow,
+    });
   }
 
   async prepareCall(provider: string, model: string, signal?: AbortSignal): Promise<PreparedAdapterCall> {
@@ -425,7 +434,12 @@ export class CliProviderRegistry {
     }
 
     const timeoutMs = configSnapshot.requestTimeoutMs;
-    const turnContext: DriverTurnContext = { sessionManager: this.sessionManager };
+    const attachments = this.options.getAttachments?.();
+    const turnContext: DriverTurnContext = {
+      sessionManager: this.sessionManager,
+      ...(attachments ? { attachments } : {}),
+      ...(this.options.onClaudeRateLimit ? { onClaudeRateLimit: this.options.onClaudeRateLimit } : {}),
+    };
     if (kind === 'codex') {
       await this.drivers.runCodexTurn(
         options,
@@ -574,14 +588,24 @@ export function toResolvedModelInfo(
   providerId: CliProviderId,
   modelId: string,
   discovered: DiscoveredCliModel | undefined,
+  probeDefaults?: {
+    readonly supportsImageInput?: boolean;
+    readonly defaultContextWindow?: number;
+  },
 ): LlmResolvedModelInfo {
   const name = discovered?.name?.trim() || modelId;
+  const fallbackWindow =
+    typeof probeDefaults?.defaultContextWindow === 'number'
+    && Number.isInteger(probeDefaults.defaultContextWindow)
+    && probeDefaults.defaultContextWindow > 0
+      ? probeDefaults.defaultContextWindow
+      : DEFAULT_CONTEXT_WINDOW;
   const contextWindow =
     typeof discovered?.contextWindow === 'number'
     && Number.isInteger(discovered.contextWindow)
     && discovered.contextWindow > 0
       ? discovered.contextWindow
-      : DEFAULT_CONTEXT_WINDOW;
+      : fallbackWindow;
 
   const efforts = normalizeReasoningEfforts(discovered);
   const defaultEffortRaw = discovered?.defaultReasoningEffort?.trim();
@@ -596,7 +620,7 @@ export function toResolvedModelInfo(
     name,
     ...(discovered?.description?.trim() ? { description: discovered.description.trim() } : {}),
     context: { contextWindow },
-    inputModalities: ['text'],
+    inputModalities: resolveInputModalities(discovered, probeDefaults?.supportsImageInput),
     ...(efforts.length > 0
       ? {
           reasoning: {
@@ -606,6 +630,26 @@ export function toResolvedModelInfo(
         }
       : {}),
   };
+}
+
+function resolveInputModalities(
+  discovered: DiscoveredCliModel | undefined,
+  probeSupportsImage?: boolean,
+): readonly ModelModality[] {
+  if (Array.isArray(discovered?.inputModalities) && discovered.inputModalities.length > 0) {
+    const out: ModelModality[] = [];
+    for (const mod of discovered.inputModalities) {
+      if ((mod === 'text' || mod === 'image') && !out.includes(mod)) {
+        out.push(mod);
+      }
+    }
+    if (!out.includes('text')) out.unshift('text');
+    return out;
+  }
+  if (probeSupportsImage) {
+    return ['text', 'image'];
+  }
+  return ['text'];
 }
 
 function normalizeReasoningEfforts(discovered: DiscoveredCliModel | undefined): LlmReasoningEffortInfo[] {

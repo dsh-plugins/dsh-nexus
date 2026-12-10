@@ -1,9 +1,12 @@
 import type { ChildProcess } from 'node:child_process';
 import type { DiscoveredCliModel } from '../shared/types.js';
+import type { AttachmentStoreLike } from './dsh-llm-types.js';
 import type { CliSessionManager } from './session-manager.js';
 
 export interface DriverTurnContext {
   readonly sessionManager?: CliSessionManager;
+  readonly attachments?: AttachmentStoreLike;
+  readonly onClaudeRateLimit?: (event: Record<string, unknown>) => void;
 }
 
 export interface CliProbeResult {
@@ -11,6 +14,8 @@ export interface CliProbeResult {
   readonly version?: string;
   readonly executable?: string;
   readonly error?: string;
+  readonly supportsImageInput?: boolean;
+  readonly defaultContextWindow?: number;
   readonly models: readonly DiscoveredCliModel[];
 }
 

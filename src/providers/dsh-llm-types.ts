@@ -65,6 +65,7 @@ export interface ImageBlock {
   type: 'image';
   attachment?: {
     id?: string;
+    attachmentId?: string;
     path?: string;
     filePath?: string;
     filename?: string;
@@ -72,8 +73,41 @@ export interface ImageBlock {
     mediaType?: string;
     mimeType?: string;
     bytes?: number;
+    width?: number;
+    height?: number;
   };
   offloaded?: true;
+}
+
+export interface ImageRequestTargetLike {
+  readonly width: number;
+  readonly height: number;
+  readonly maxBytes?: number;
+  readonly maxImageBytes?: number;
+  readonly imageTargetBytes?: number;
+}
+
+export interface RequestImageAttachmentLike {
+  readonly data: Uint8Array;
+  readonly mediaType?: string;
+  readonly bytes?: number;
+  readonly width?: number;
+  readonly height?: number;
+  readonly ref?: {
+    readonly mediaType?: string;
+  };
+}
+
+export interface AttachmentStoreLike {
+  readImageRequest?(
+    ref: NonNullable<ImageBlock['attachment']>,
+    target: ImageRequestTargetLike,
+    signal?: AbortSignal,
+  ): Promise<RequestImageAttachmentLike>;
+  readImage?(
+    ref: NonNullable<ImageBlock['attachment']>,
+    signal?: AbortSignal,
+  ): Promise<RequestImageAttachmentLike>;
 }
 
 export interface FileBlock {

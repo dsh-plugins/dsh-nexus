@@ -221,6 +221,7 @@ function normalizeMessageContentForFingerprint(content: RequestMessage['content'
         attachment: block.attachment
           ? {
               id: block.attachment.id ?? null,
+              attachmentId: block.attachment.attachmentId ?? null,
               path: block.attachment.path ?? block.attachment.filePath ?? null,
               filename: block.attachment.filename ?? block.attachment.name ?? null,
               mediaType: block.attachment.mediaType ?? block.attachment.mimeType ?? null,

@@ -142,6 +142,7 @@ export interface DiscoveredCliModel {
   description?: string;
   isDefault?: boolean;
   contextWindow?: number;
+  inputModalities?: ('text' | 'image')[];
   reasoningEfforts?: string[];
   reasoningEffortOptions?: DiscoveredReasoningEffort[];
   defaultReasoningEffort?: string;
