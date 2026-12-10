@@ -332,8 +332,11 @@ test('Host HTTP API serves GET /api/dsh-nexus/quota without blocking initialize/
 
       // Record Claude observation and fetch all providers
       registry.recordClaudeRateLimitObservation({
-        rateLimitType: '5h',
-        utilization: 0.25,
+        type: 'rate_limit_event',
+        rate_limit_info: {
+          rateLimitType: 'five_hour',
+          utilization: 0.25,
+        },
       });
       const allRes = await fetch(`${base}/quota`);
       assert.equal(allRes.status, 200);
@@ -342,6 +345,15 @@ test('Host HTTP API serves GET /api/dsh-nexus/quota without blocking initialize/
       assert.equal(allJson.providers.find((p) => p.providerId === 'codex-cli')?.status, 'unsupported');
       assert.equal(allJson.providers.find((p) => p.providerId === 'claude-cli')?.status, 'ok');
       assert.equal(allJson.providers.find((p) => p.providerId === 'agy-cli')?.status, 'ok');
+
+      // Updating Claude config clears stale Claude rate-limit observation
+      const nextCfg = registry.getConfigSnapshot();
+      nextCfg.providers.claude.binPath = '/custom/claude';
+      await registry.updateConfig(nextCfg);
+      const claudeAfterCfgRes = await fetch(`${base}/quota?providerId=claude-cli`);
+      assert.equal(claudeAfterCfgRes.status, 200);
+      const claudeAfterCfgJson = (await claudeAfterCfgRes.json()) as NexusQuotaResponse;
+      assert.equal(claudeAfterCfgJson.providers[0]!.status, 'unavailable');
     } finally {
       await new Promise<void>((resolve) => srv.close(() => resolve()));
       registry.dispose();

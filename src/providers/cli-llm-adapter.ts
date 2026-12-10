@@ -260,7 +260,9 @@ export class CliProviderRegistry {
     const configSnap = this.config;
     const providers = await Promise.all(
       targets.map(async (entry): Promise<ProviderQuotaSnapshot> => {
-        const cachedProbe = this.probes.get(entry.kind)?.result;
+        const cachedProbeEntry = this.probes.get(entry.kind);
+        const currentSig = this.signatureFor(entry.kind, configSnap);
+        const cachedProbe = cachedProbeEntry?.signature === currentSig ? cachedProbeEntry.result : undefined;
         if (entry.kind !== 'claude' && cachedProbe && !cachedProbe.installed) {
           return createUnavailableQuotaSnapshot(
             entry.kind,
@@ -379,6 +381,12 @@ export class CliProviderRegistry {
     }
 
     if (refreshTargets.length > 0) {
+      for (const kind of refreshTargets) {
+        this.quotaService.clearCache(kind);
+        if (kind === 'claude') {
+          this.quotaService.clearClaudeObservation();
+        }
+      }
       await Promise.all(refreshTargets.map((kind) => this.ensureProbed(kind, true)));
     }
     this.syncRegistration();
@@ -541,6 +549,7 @@ export class CliProviderRegistry {
     if (this.disposed) return;
     this.disposed = true;
     this.quotaService.clearCache();
+    this.quotaService.clearClaudeObservation();
     const reg = this.registration;
     this.registration = undefined;
     this.registeredProviders = [];

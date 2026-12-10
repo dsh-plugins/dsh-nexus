@@ -2,13 +2,17 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
+import { LineRpcChannel } from '../src/cli/line-rpc.js';
 import {
   ProviderQuotaService,
   executeAgyUsageCli,
   executeCodexAccountQuery,
   parseAgyUsagePayload,
+  parseClaudeRateLimitObservation,
   parseCodexAccountQuota,
+  sanitizeQuotaErrorMessage,
 } from '../src/providers/quota-service.js';
 
 test('parseAgyUsagePayload parses grouped buckets, omits empty reset_time, sorts windows, and handles auth_required', () => {
@@ -400,4 +404,306 @@ test('ProviderQuotaService returns unavailable for Claude by default and stores 
   assert.equal(fetched.status, 'ok');
   assert.equal(fetched.cached, true);
   assert.equal(fetched.groups[0]!.buckets[0]!.remainingPercent, 58);
+});
+
+test('LineRpcChannel ignores non-object JSON primitives (null, number, array) without crashing', async () => {
+  const stdout = new PassThrough();
+  const stdin = new PassThrough();
+  const receivedMessages: unknown[] = [];
+  const parseErrors: string[] = [];
+
+  const rpc = new LineRpcChannel(
+    stdout,
+    stdin,
+    (msg) => receivedMessages.push(msg),
+    (_err, raw) => parseErrors.push(raw),
+  );
+
+  try {
+    const reqPromise = rpc.request<{ ok: boolean }>('account/read', {}, 2_000);
+    // Feed valid JSON non-object lines before the real JSON-RPC response
+    stdout.write('null\n');
+    stdout.write('123\n');
+    stdout.write('[]\n');
+    stdout.write('"plain-string"\n');
+    stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notify/ping', params: { ok: true } })}\n`);
+    stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, result: { ok: true } })}\n`);
+
+    const result = await reqPromise;
+    assert.deepEqual(result, { ok: true });
+    assert.equal(parseErrors.length, 0);
+    assert.equal(receivedMessages.length, 1);
+  } finally {
+    rpc.close();
+    stdout.destroy();
+    stdin.destroy();
+  }
+});
+
+test('ProviderQuotaService prevents stale in-flight query from overwriting forceRefresh cache and isolates signatures', async () => {
+  const makeAgyStdout = (fraction: number) =>
+    JSON.stringify({
+      status: 'SUCCESS',
+      command: {
+        name: 'usage',
+        data: {
+          groups: [
+            {
+              name: 'Gemini Models',
+              buckets: [
+                {
+                  id: 'gemini-weekly',
+                  name: 'Weekly Limit Remaining',
+                  window: 'weekly',
+                  remaining_fraction: fraction,
+                },
+              ],
+            },
+          ],
+        },
+      },
+    });
+
+  let callIndex = 0;
+  const resolvers: Array<() => void> = [];
+  const fractions = [0.2, 0.8, 0.95, 0.35];
+
+  const service = new ProviderQuotaService({
+    cacheTtlMs: 60_000,
+    now: () => 1_700_000_000_000,
+    runners: {
+      runAgyUsage: async () => {
+        const idx = callIndex;
+        callIndex += 1;
+        await new Promise<void>((resolve) => {
+          resolvers[idx] = resolve;
+        });
+        return {
+          stdout: makeAgyStdout(fractions[idx]!),
+          stderr: '',
+          exitCode: 0,
+        };
+      },
+    },
+  });
+
+  const targetA = { binPath: '/bin/agy-a' };
+  const targetB = { binPath: '/bin/agy-b' };
+
+  // 1. Normal query A is in-flight (will return 20%)
+  const queryA = service.getProviderQuota('agy', targetA);
+  // 2. Force refresh B starts while A is still in-flight (will return 80%)
+  const forceB = service.getProviderQuota('agy', targetA, { forceRefresh: true });
+  // 3. Another normal query C for the same config reuses in-flight forceRefresh B
+  const queryC = service.getProviderQuota('agy', targetA);
+
+  assert.equal(callIndex, 2);
+
+  // Force refresh B settles first (80%)
+  resolvers[1]!();
+  const [resB, resC] = await Promise.all([forceB, queryC]);
+  assert.equal(resB.groups[0]!.buckets[0]!.remainingPercent, 80);
+  assert.equal(resC.groups[0]!.buckets[0]!.remainingPercent, 80);
+
+  // Stale normal query A settles later (20%) — must NOT overwrite cache
+  resolvers[0]!();
+  const resA = await queryA;
+  assert.equal(resA.groups[0]!.buckets[0]!.remainingPercent, 20);
+
+  // Subsequent cache read must still see 80%
+  const cachedAfterRace = await service.getProviderQuota('agy', targetA);
+  assert.equal(cachedAfterRace.cached, true);
+  assert.equal(cachedAfterRace.groups[0]!.buckets[0]!.remainingPercent, 80);
+  assert.equal(callIndex, 2);
+
+  // 4. Even with valid cache (80%), a normal query while forceRefresh E is in-flight reuses E (95%)
+  const forceE = service.getProviderQuota('agy', targetA, { forceRefresh: true });
+  const queryF = service.getProviderQuota('agy', targetA);
+  assert.equal(callIndex, 3);
+  resolvers[2]!();
+  const [resE, resF] = await Promise.all([forceE, queryF]);
+  assert.equal(resE.groups[0]!.buckets[0]!.remainingPercent, 95);
+  assert.equal(resF.groups[0]!.buckets[0]!.remainingPercent, 95);
+
+  // 5. Different config signature has its own isolated cache slot
+  const queryOther = service.getProviderQuota('agy', targetB);
+  assert.equal(callIndex, 4);
+  resolvers[3]!();
+  const resOther = await queryOther;
+  assert.equal(resOther.groups[0]!.buckets[0]!.remainingPercent, 35);
+
+  const cachedA = await service.getProviderQuota('agy', targetA);
+  const cachedB = await service.getProviderQuota('agy', targetB);
+  assert.equal(cachedA.cached, true);
+  assert.equal(cachedA.groups[0]!.buckets[0]!.remainingPercent, 95);
+  assert.equal(cachedB.cached, true);
+  assert.equal(cachedB.groups[0]!.buckets[0]!.remainingPercent, 35);
+  assert.equal(callIndex, 4);
+});
+
+test('parseAgyUsagePayload rejects non-zero exit code, signal termination, non-usage JSON, and redacts credentials', async () => {
+  const validUsageStdout = JSON.stringify({
+    status: 'SUCCESS',
+    command: {
+      name: 'usage',
+      data: {
+        groups: [
+          {
+            name: 'Gemini Models',
+            buckets: [{ id: 'b1', window: '5h', remaining_fraction: 0.7 }],
+          },
+        ],
+      },
+    },
+  });
+
+  // Exit code 1 must NOT be marked ok even when stdout has bucket JSON
+  const nonZero = parseAgyUsagePayload(
+    validUsageStdout,
+    'request failed: Authorization: Bearer eyJhbGciOi.secret.tok via http://alice:topsecret@proxy.example.com:8080?api_key=my_api_key_123&token=tok_456',
+    1,
+    1_700_000_000_000,
+    null,
+  );
+  assert.equal(nonZero.status, 'error');
+  assert.equal(nonZero.groups.length, 0);
+  assert.doesNotMatch(nonZero.message ?? '', /eyJhbGciOi|topsecret|my_api_key_123|tok_456/);
+  assert.match(nonZero.message ?? '', /Bearer \[REDACTED\]/);
+  assert.match(nonZero.message ?? '', /http:\/\/\[REDACTED\]@proxy\.example\.com:8080/);
+  assert.match(nonZero.message ?? '', /api_key=\[REDACTED\]/);
+  assert.match(nonZero.message ?? '', /token=\[REDACTED\]/);
+
+  // Signal termination (code=null, signal='SIGTERM') must NOT be treated as exitCode 0
+  const signaled = parseAgyUsagePayload(validUsageStdout, '', null, 1_700_000_000_000, 'SIGTERM');
+  assert.equal(signaled.status, 'error');
+  assert.equal(signaled.groups.length, 0);
+  assert.match(signaled.message ?? '', /SIGTERM/);
+
+  // Stray top-level groups JSON without command.data.groups must NOT be marked ok
+  const nonUsageJson = parseAgyUsagePayload(
+    JSON.stringify({ groups: [{ name: 'Log', buckets: [{ id: 'x', remaining_fraction: 0.5 }] }] }),
+    '',
+    0,
+    1_700_000_000_000,
+  );
+  assert.equal(nonUsageJson.status, 'unavailable');
+  assert.equal(nonUsageJson.groups.length, 0);
+
+  // Overlong stderr is truncated within 300 chars
+  const longMessage = sanitizeQuotaErrorMessage(`fatal: ${'x'.repeat(500)} token=secret_val`);
+  assert.ok(longMessage.length <= 300);
+  assert.doesNotMatch(longMessage, /secret_val/);
+
+  // Non-zero / signaled failure must NOT be cached by ProviderQuotaService
+  let calls = 0;
+  const service = new ProviderQuotaService({
+    cacheTtlMs: 60_000,
+    runners: {
+      runAgyUsage: async () => {
+        calls += 1;
+        if (calls === 1) {
+          return { stdout: validUsageStdout, stderr: 'boom', exitCode: 1, signal: null };
+        }
+        if (calls === 2) {
+          return { stdout: validUsageStdout, stderr: '', exitCode: null, signal: 'SIGTERM' };
+        }
+        return { stdout: validUsageStdout, stderr: '', exitCode: 0, signal: null };
+      },
+    },
+  });
+
+  const first = await service.getProviderQuota('agy');
+  assert.equal(first.status, 'error');
+  const second = await service.getProviderQuota('agy');
+  assert.equal(second.status, 'error');
+  const third = await service.getProviderQuota('agy');
+  assert.equal(third.status, 'ok');
+  assert.equal(calls, 3);
+});
+
+test('executeAgyUsageCli destroys stdio pipes cleanly on timeout without hanging', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nexus-test-agy-timeout-'));
+  try {
+    const slowAgy = join(dir, 'slow-agy.sh');
+    await writeFile(
+      slowAgy,
+      `#!/usr/bin/env sh
+sleep 5
+`,
+      { mode: 0o755 },
+    );
+
+    const start = Date.now();
+    await assert.rejects(
+      () => executeAgyUsageCli(slowAgy, { ...process.env }, 150),
+      /查询超时/,
+    );
+    assert.ok(Date.now() - start < 2_500, 'timeout cleanup should return promptly');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('parseClaudeRateLimitObservation supports nested rate_limit_info and rejects out-of-order older observations', async () => {
+  const nestedSnap = parseClaudeRateLimitObservation(
+    {
+      type: 'rate_limit_event',
+      session_id: 'sess-123',
+      observedAt: 1_700_000_200_000,
+      rate_limit_info: {
+        status: 'allowed_warning',
+        utilization: 0.82,
+        resetsAt: 1_799_999_999,
+        rateLimitType: 'five_hour',
+      },
+    },
+    1_700_000_000_000,
+  );
+  assert.equal(nestedSnap.status, 'ok');
+  assert.equal(nestedSnap.fetchedAt, 1_700_000_200_000);
+  assert.equal(nestedSnap.groups.length, 1);
+  assert.equal(nestedSnap.groups[0]!.buckets[0]!.id, 'five_hour');
+  assert.equal(nestedSnap.groups[0]!.buckets[0]!.windowDurationMins, 300);
+  assert.equal(nestedSnap.groups[0]!.buckets[0]!.usedPercent, 82);
+  assert.equal(nestedSnap.groups[0]!.buckets[0]!.remainingPercent, 18);
+  assert.equal(nestedSnap.groups[0]!.buckets[0]!.resetsAtMs, 1_799_999_999 * 1000);
+
+  const service = new ProviderQuotaService({ now: () => 1_700_000_250_000 });
+  service.recordClaudeRateLimitObservation({
+    type: 'rate_limit_event',
+    observedAt: 1_700_000_200_000,
+    rate_limit_info: {
+      utilization: 0.82,
+      rateLimitType: 'five_hour',
+    },
+  });
+
+  // Out-of-order older event must NOT overwrite newer observation
+  const ignored = service.recordClaudeRateLimitObservation({
+    type: 'rate_limit_event',
+    observedAt: 1_700_000_100_000,
+    rate_limit_info: {
+      utilization: 0.1,
+      rateLimitType: 'five_hour',
+    },
+  });
+  assert.equal(ignored.fetchedAt, 1_700_000_200_000);
+  assert.equal(ignored.groups[0]!.buckets[0]!.remainingPercent, 18);
+
+  const current = await service.getProviderQuota('claude');
+  assert.equal(current.fetchedAt, 1_700_000_200_000);
+  assert.equal(current.groups[0]!.buckets[0]!.remainingPercent, 18);
+
+  // Newer observation updates normally
+  service.recordClaudeRateLimitObservation({
+    type: 'rate_limit_event',
+    observedAt: 1_700_000_300_000,
+    rate_limit_info: {
+      utilization: 0.5,
+      rateLimitType: 'seven_day',
+    },
+  });
+  const updated = await service.getProviderQuota('claude');
+  assert.equal(updated.fetchedAt, 1_700_000_300_000);
+  assert.equal(updated.groups[0]!.buckets[0]!.remainingPercent, 50);
 });

@@ -410,6 +410,13 @@ function deriveTestStates(
   return next;
 }
 
+function getProviderConfigSignature(kind: CliKind, config: NexusProvidersConfig): string {
+  if (kind === 'agy') {
+    return JSON.stringify([config.providers.agy.binPath.trim(), config.providers.agy.envJson.trim()]);
+  }
+  return JSON.stringify([config.providers[kind].binPath.trim()]);
+}
+
 export function ProvidersSettingsPage(_props: ProvidersSettingsPageProps): React.ReactElement {
   injectStyle('@dsh-plugin/dsh-nexus', 'ui/settings-page.css', PAGE_CSS);
 
@@ -426,6 +433,8 @@ export function ProvidersSettingsPage(_props: ProvidersSettingsPageProps): React
 
   const mountedRef = React.useRef(true);
   const quotaSeqRef = React.useRef<Partial<Record<CliProviderId, number>>>({});
+  const quotaConfigSigRef = React.useRef<Partial<Record<CliProviderId, string>>>({});
+  const quotaInFlightRef = React.useRef<Partial<Record<CliProviderId, { seq: number; refresh: boolean }>>>({});
 
   React.useEffect(() => {
     mountedRef.current = true;
@@ -434,49 +443,81 @@ export function ProvidersSettingsPage(_props: ProvidersSettingsPageProps): React
     };
   }, []);
 
-  const loadProviderQuota = React.useCallback((providerId: CliProviderId, refresh = false) => {
-    const seq = (quotaSeqRef.current[providerId] ?? 0) + 1;
-    quotaSeqRef.current[providerId] = seq;
-    setQuotaStates((prev) => ({
-      ...prev,
-      [providerId]: {
-        ...prev[providerId],
-        loading: true,
-        error: undefined,
-      },
-    }));
+  const loadProviderQuota = React.useCallback(
+    (providerId: CliProviderId, refresh = false, options?: { clearSnapshot?: boolean }) => {
+      if (!mountedRef.current) return;
+      const clearSnapshot = Boolean(options?.clearSnapshot);
+      const active = quotaInFlightRef.current[providerId];
+      if (!refresh && !clearSnapshot && active?.refresh) {
+        return;
+      }
 
-    void fetchNexusQuota({ providerId, refresh })
-      .then((res) => {
-        if (!mountedRef.current || quotaSeqRef.current[providerId] !== seq) return;
-        const snapshot = res.providers.find((item) => item.providerId === providerId) ?? res.providers[0];
-        setQuotaStates((prev) => ({
-          ...prev,
-          [providerId]: {
-            loading: false,
-            snapshot,
-            error: undefined,
-          },
-        }));
-      })
-      .catch((err) => {
-        if (!mountedRef.current || quotaSeqRef.current[providerId] !== seq) return;
-        setQuotaStates((prev) => ({
-          ...prev,
-          [providerId]: {
-            ...prev[providerId],
-            loading: false,
-            error: err instanceof Error ? err.message : String(err),
-          },
-        }));
-      });
-  }, []);
+      const seq = (quotaSeqRef.current[providerId] ?? 0) + 1;
+      quotaSeqRef.current[providerId] = seq;
+      quotaInFlightRef.current[providerId] = { seq, refresh };
+      setQuotaStates((prev) => ({
+        ...prev,
+        [providerId]: {
+          ...(clearSnapshot ? {} : prev[providerId]),
+          loading: true,
+          error: undefined,
+        },
+      }));
+
+      void fetchNexusQuota({ providerId, refresh })
+        .then((res) => {
+          if (quotaInFlightRef.current[providerId]?.seq === seq) {
+            delete quotaInFlightRef.current[providerId];
+          }
+          if (!mountedRef.current || quotaSeqRef.current[providerId] !== seq) return;
+          const snapshot = res.providers.find((item) => item.providerId === providerId) ?? res.providers[0];
+          setQuotaStates((prev) => ({
+            ...prev,
+            [providerId]: {
+              loading: false,
+              snapshot,
+              error: undefined,
+            },
+          }));
+        })
+        .catch((err) => {
+          if (quotaInFlightRef.current[providerId]?.seq === seq) {
+            delete quotaInFlightRef.current[providerId];
+          }
+          if (!mountedRef.current || quotaSeqRef.current[providerId] !== seq) return;
+          setQuotaStates((prev) => ({
+            ...prev,
+            [providerId]: {
+              ...prev[providerId],
+              loading: false,
+              error: err instanceof Error ? err.message : String(err),
+            },
+          }));
+        });
+    },
+    [],
+  );
 
   const triggerAsyncQuotaLoads = React.useCallback(
-    (providersList: readonly CliProviderStatus[], refresh = false) => {
+    (
+      providersList: readonly CliProviderStatus[],
+      refresh = false,
+      changedProviders?: ReadonlySet<CliProviderId>,
+    ) => {
+      if (!mountedRef.current) return;
       for (const provider of providersList) {
+        const configChanged = Boolean(changedProviders?.has(provider.providerId));
         if (provider.installed) {
-          loadProviderQuota(provider.providerId, refresh);
+          loadProviderQuota(provider.providerId, refresh, { clearSnapshot: configChanged });
+        } else if (configChanged) {
+          quotaSeqRef.current[provider.providerId] = (quotaSeqRef.current[provider.providerId] ?? 0) + 1;
+          delete quotaInFlightRef.current[provider.providerId];
+          setQuotaStates((prev) => {
+            if (!(provider.providerId in prev)) return prev;
+            const next = { ...prev };
+            delete next[provider.providerId];
+            return next;
+          });
         }
       }
     },
@@ -485,6 +526,17 @@ export function ProvidersSettingsPage(_props: ProvidersSettingsPageProps): React
 
   const applyServerStatus = React.useCallback(
     (nextStatus: NexusStatusResponse, resetDraft: boolean) => {
+      if (!mountedRef.current) return;
+      const changedProviders = new Set<CliProviderId>();
+      for (const provider of nextStatus.providers) {
+        const prevSig = quotaConfigSigRef.current[provider.providerId];
+        const nextSig = getProviderConfigSignature(provider.kind, nextStatus.config);
+        quotaConfigSigRef.current[provider.providerId] = nextSig;
+        if (prevSig !== undefined && prevSig !== nextSig) {
+          changedProviders.add(provider.providerId);
+        }
+      }
+
       setStatus(nextStatus);
       setTestStates((prev) => deriveTestStates(nextStatus.providers, prev));
       if (resetDraft) {
@@ -492,7 +544,7 @@ export function ProvidersSettingsPage(_props: ProvidersSettingsPageProps): React
         setTimeoutSecondsInput(String(Math.round(nextStatus.config.requestTimeoutMs / 1000)));
         setDirty(false);
       }
-      triggerAsyncQuotaLoads(nextStatus.providers, false);
+      triggerAsyncQuotaLoads(nextStatus.providers, false, changedProviders);
     },
     [triggerAsyncQuotaLoads],
   );
@@ -501,15 +553,19 @@ export function ProvidersSettingsPage(_props: ProvidersSettingsPageProps): React
     setLoading(true);
     try {
       const data = await fetchNexusStatus();
+      if (!mountedRef.current) return;
       applyServerStatus(data, true);
       setFeedback(null);
     } catch (err) {
+      if (!mountedRef.current) return;
       setFeedback({
         type: 'error',
         message: `读取 CLI 提供方状态失败：${err instanceof Error ? err.message : String(err)}`,
       });
     } finally {
-      setLoading(false);
+      if (mountedRef.current) {
+        setLoading(false);
+      }
     }
   }, [applyServerStatus]);
 
@@ -548,6 +604,7 @@ export function ProvidersSettingsPage(_props: ProvidersSettingsPageProps): React
     setFeedback(null);
     try {
       const next = await refreshNexusProviders();
+      if (!mountedRef.current) return;
       applyServerStatus(next, !dirty);
       const activeCount = next.providers.filter((p) => p.registered).length;
       setFeedback({
@@ -555,12 +612,15 @@ export function ProvidersSettingsPage(_props: ProvidersSettingsPageProps): React
         message: `已完成 CLI 检测与模型同步，当前已接入 ${activeCount} / ${next.providers.length} 个本地 CLI 提供方。`,
       });
     } catch (err) {
+      if (!mountedRef.current) return;
       setFeedback({
         type: 'error',
         message: `刷新 CLI 检测失败：${err instanceof Error ? err.message : String(err)}`,
       });
     } finally {
-      setRefreshing(false);
+      if (mountedRef.current) {
+        setRefreshing(false);
+      }
     }
   };
 
@@ -582,6 +642,7 @@ export function ProvidersSettingsPage(_props: ProvidersSettingsPageProps): React
         requestTimeoutMs: Math.round(parsedTimeoutSeconds) * 1000,
       };
       const next = await saveNexusConfig(payload);
+      if (!mountedRef.current) return;
       applyServerStatus(next, true);
       const activeCount = next.providers.filter((p) => p.registered).length;
       setFeedback({
@@ -589,12 +650,15 @@ export function ProvidersSettingsPage(_props: ProvidersSettingsPageProps): React
         message: `配置已保存并同步到 DSH 模型目录（当前已接入 ${activeCount} 个提供方）。`,
       });
     } catch (err) {
+      if (!mountedRef.current) return;
       setFeedback({
         type: 'error',
         message: `保存配置失败：${err instanceof Error ? err.message : String(err)}`,
       });
     } finally {
-      setSaving(false);
+      if (mountedRef.current) {
+        setSaving(false);
+      }
     }
   };
 
@@ -603,15 +667,19 @@ export function ProvidersSettingsPage(_props: ProvidersSettingsPageProps): React
     setFeedback(null);
     try {
       const next = await saveNexusConfig(DEFAULT_PROVIDERS_CONFIG);
+      if (!mountedRef.current) return;
       applyServerStatus(next, true);
       setFeedback({ type: 'success', message: '已恢复默认配置并重新检测本地 CLI。' });
     } catch (err) {
+      if (!mountedRef.current) return;
       setFeedback({
         type: 'error',
         message: `恢复默认配置失败：${err instanceof Error ? err.message : String(err)}`,
       });
     } finally {
-      setSaving(false);
+      if (mountedRef.current) {
+        setSaving(false);
+      }
     }
   };
 

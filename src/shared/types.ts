@@ -236,21 +236,38 @@ export interface ClaudeRateLimitWindowObservation {
   name?: string;
   window?: string;
   windowDurationMins?: number;
+  window_duration_mins?: number;
   utilization?: number;
   usedPercent?: number;
+  used_percent?: number;
   remainingPercent?: number;
+  remaining_percent?: number;
   resetsAt?: number | string;
+  resets_at?: number | string;
 }
 
-export interface ClaudeRateLimitObservation {
+export interface ClaudeRateLimitInfoPayload {
   observedAt?: number;
+  observed_at?: number;
   status?: string;
   message?: string;
   rateLimitType?: string;
+  rate_limit_type?: string;
   utilization?: number;
   usedPercent?: number;
+  used_percent?: number;
   remainingPercent?: number;
+  remaining_percent?: number;
   resetsAt?: number | string;
+  resets_at?: number | string;
   windowDurationMins?: number;
+  window_duration_mins?: number;
   unifiedWindows?: readonly ClaudeRateLimitWindowObservation[];
+  unified_windows?: readonly ClaudeRateLimitWindowObservation[];
+}
+
+export interface ClaudeRateLimitObservation extends ClaudeRateLimitInfoPayload {
+  type?: string;
+  session_id?: string;
+  rate_limit_info?: ClaudeRateLimitInfoPayload;
 }

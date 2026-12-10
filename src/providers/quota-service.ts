@@ -6,7 +6,6 @@ import {
   getCatalogEntryByKind,
   parseEnvJsonOverride,
   type ClaudeRateLimitObservation,
-  type ClaudeRateLimitWindowObservation,
   type CliKind,
   type ProviderQuotaSnapshot,
   type QuotaBucket,
@@ -23,6 +22,7 @@ export const DEFAULT_CODEX_QUOTA_TIMEOUT_MS = 15_000;
 
 const MAX_USAGE_STDOUT_BYTES = 512 * 1024;
 const MAX_USAGE_STDERR_BYTES = 64 * 1024;
+const MAX_ERROR_SUMMARY_LENGTH = 300;
 const AUTH_ERROR_RE =
   /authentication required|not logged in|not signed in|auth_required|unauthorized|invalid_grant|sign in|login required/i;
 
@@ -30,6 +30,7 @@ export interface AgyUsageExecResult {
   readonly stdout: string;
   readonly stderr: string;
   readonly exitCode?: number | null;
+  readonly signal?: NodeJS.Signals | null;
 }
 
 export interface CodexAccountQueryResult {
@@ -56,13 +57,16 @@ export interface ProviderQuotaServiceOptions {
 }
 
 interface CachedQuotaEntry {
+  readonly kind: CliKind;
   readonly signature: string;
   readonly storedAt: number;
   readonly snapshot: ProviderQuotaSnapshot;
 }
 
 interface InFlightQuotaEntry {
+  readonly kind: CliKind;
   readonly forceRefresh: boolean;
+  readonly generation: number;
   readonly promise: Promise<ProviderQuotaSnapshot>;
 }
 
@@ -78,7 +82,10 @@ export class ProviderQuotaService {
   private readonly codexTimeoutMs: number;
   private readonly now: () => number;
 
-  private readonly cache = new Map<CliKind, CachedQuotaEntry>();
+  private nextGeneration = 0;
+  private readonly cache = new Map<string, CachedQuotaEntry>();
+  private readonly latestGeneration = new Map<string, number>();
+  private readonly kindInvalidatedAt = new Map<CliKind, number>();
   private readonly inFlight = new Map<string, InFlightQuotaEntry>();
   private claudeObservation: ProviderQuotaSnapshot | undefined;
 
@@ -92,6 +99,9 @@ export class ProviderQuotaService {
 
   recordClaudeRateLimitObservation(observation: ClaudeRateLimitObservation): ProviderQuotaSnapshot {
     const snapshot = parseClaudeRateLimitObservation(observation, this.now());
+    if (this.claudeObservation && snapshot.fetchedAt < this.claudeObservation.fetchedAt) {
+      return cloneSnapshot(this.claudeObservation);
+    }
     this.claudeObservation = snapshot;
     return cloneSnapshot(snapshot);
   }
@@ -101,11 +111,26 @@ export class ProviderQuotaService {
   }
 
   clearCache(kind?: CliKind): void {
+    const invalidatedAt = ++this.nextGeneration;
     if (kind) {
-      this.cache.delete(kind);
+      this.kindInvalidatedAt.set(kind, invalidatedAt);
+      for (const [key, entry] of this.cache) {
+        if (entry.kind === kind) {
+          this.cache.delete(key);
+        }
+      }
+      for (const [key, entry] of this.inFlight) {
+        if (entry.kind === kind) {
+          this.inFlight.delete(key);
+        }
+      }
       return;
     }
+    this.kindInvalidatedAt.set('codex', invalidatedAt);
+    this.kindInvalidatedAt.set('claude', invalidatedAt);
+    this.kindInvalidatedAt.set('agy', invalidatedAt);
     this.cache.clear();
+    this.inFlight.clear();
   }
 
   async getProviderQuota(
@@ -119,39 +144,48 @@ export class ProviderQuotaService {
 
     const forceRefresh = Boolean(options.forceRefresh);
     const signature = signatureForTarget(kind, target);
-    const flightKey = `${kind}:${signature}`;
+    const cacheKey = `${kind}:${signature}`;
 
     if (!forceRefresh) {
-      const cached = this.cache.get(kind);
-      if (
-        cached
-        && cached.signature === signature
-        && this.now() - cached.storedAt < this.cacheTtlMs
-      ) {
+      const existing = this.inFlight.get(cacheKey);
+      if (existing?.forceRefresh) {
+        return cloneSnapshot(await existing.promise);
+      }
+
+      const cached = this.cache.get(cacheKey);
+      if (cached && this.now() - cached.storedAt < this.cacheTtlMs) {
         return {
           ...cloneSnapshot(cached.snapshot),
           cached: true,
         };
       }
 
-      const existing = this.inFlight.get(flightKey);
       if (existing) {
         return cloneSnapshot(await existing.promise);
       }
     } else {
-      const existing = this.inFlight.get(flightKey);
+      const existing = this.inFlight.get(cacheKey);
       if (existing?.forceRefresh) {
         return cloneSnapshot(await existing.promise);
       }
     }
+
+    const generation = ++this.nextGeneration;
+    this.latestGeneration.set(cacheKey, generation);
 
     const queryPromise = (async (): Promise<ProviderQuotaSnapshot> => {
       const snapshot =
         kind === 'agy'
           ? await this.queryAgyQuota(target)
           : await this.queryCodexQuota(target);
-      if (snapshot.status !== 'error') {
-        this.cache.set(kind, {
+      const invalidatedAt = this.kindInvalidatedAt.get(kind) ?? 0;
+      if (
+        snapshot.status !== 'error'
+        && this.latestGeneration.get(cacheKey) === generation
+        && generation > invalidatedAt
+      ) {
+        this.cache.set(cacheKey, {
+          kind,
           signature,
           storedAt: this.now(),
           snapshot: cloneSnapshot(snapshot),
@@ -160,14 +194,14 @@ export class ProviderQuotaService {
       return snapshot;
     })();
 
-    const entry: InFlightQuotaEntry = { forceRefresh, promise: queryPromise };
-    this.inFlight.set(flightKey, entry);
+    const entry: InFlightQuotaEntry = { kind, forceRefresh, generation, promise: queryPromise };
+    this.inFlight.set(cacheKey, entry);
 
     try {
       return cloneSnapshot(await queryPromise);
     } finally {
-      if (this.inFlight.get(flightKey) === entry) {
-        this.inFlight.delete(flightKey);
+      if (this.inFlight.get(cacheKey) === entry) {
+        this.inFlight.delete(cacheKey);
       }
     }
   }
@@ -214,7 +248,8 @@ export class ProviderQuotaService {
 
     try {
       const res = await this.runners.runAgyUsage(command, env, this.agyTimeoutMs);
-      return parseAgyUsagePayload(res.stdout, res.stderr, res.exitCode ?? 0, this.now());
+      const exitCode = res.exitCode === undefined ? 0 : res.exitCode;
+      return parseAgyUsagePayload(res.stdout, res.stderr, exitCode, this.now(), res.signal ?? null);
     } catch (err) {
       if (isCommandNotFoundError(err)) {
         return {
@@ -227,11 +262,12 @@ export class ProviderQuotaService {
           cached: false,
         };
       }
+      const rawErr = err instanceof Error ? err.message : String(err);
       return {
         providerId: 'agy-cli',
         kind: 'agy',
         status: 'error',
-        message: `查询 Antigravity 配额失败：${err instanceof Error ? err.message : String(err)}`,
+        message: `查询 Antigravity 配额失败：${sanitizeQuotaErrorMessage(rawErr)}`,
         groups: [],
         fetchedAt: this.now(),
         cached: false,
@@ -258,11 +294,12 @@ export class ProviderQuotaService {
           cached: false,
         };
       }
+      const rawErr = err instanceof Error ? err.message : String(err);
       return {
         providerId: 'codex-cli',
         kind: 'codex',
         status: 'error',
-        message: `查询 Codex 配额失败：${err instanceof Error ? err.message : String(err)}`,
+        message: `查询 Codex 配额失败：${sanitizeQuotaErrorMessage(rawErr)}`,
         groups: [],
         fetchedAt: this.now(),
         cached: false,
@@ -291,14 +328,17 @@ export async function executeAgyUsageCli(
   }
 
   child.stdin?.on('error', () => {});
+  child.stdout.on('error', () => {});
+  child.stderr?.on('error', () => {});
   child.stdin?.end();
 
   let timedOut = false;
+  let failed = false;
   let timer: NodeJS.Timeout | undefined;
 
-  const exitPromise = new Promise<{ exitCode: number | null }>((resolve, reject) => {
+  const exitPromise = new Promise<{ exitCode: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
     child.once('error', reject);
-    child.once('exit', (code) => resolve({ exitCode: code }));
+    child.once('exit', (code, signal) => resolve({ exitCode: code, signal }));
   });
 
   const timeoutPromise = new Promise<never>((_resolve, reject) => {
@@ -317,10 +357,17 @@ export async function executeAgyUsageCli(
       Promise.all([stdoutPromise, stderrPromise, exitPromise]),
       timeoutPromise,
     ]);
-    return { stdout, stderr, exitCode: exit.exitCode };
+    return { stdout, stderr, exitCode: exit.exitCode, signal: exit.signal };
+  } catch (err) {
+    failed = true;
+    throw err;
   } finally {
     if (timer) clearTimeout(timer);
-    if (timedOut || child.exitCode === null) {
+    if (timedOut || failed) {
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+    }
+    if (timedOut || failed || (child.exitCode === null && child.signalCode === null)) {
       await terminateChildProcess(child);
     }
     stdoutPromise.catch(() => {});
@@ -436,10 +483,13 @@ export function parseAgyUsagePayload(
   stderr = '',
   exitCode: number | null = 0,
   fetchedAt = Date.now(),
+  signal: NodeJS.Signals | null = null,
 ): ProviderQuotaSnapshot {
-  const rawPayload = parseJsonLoose(stdout);
+  const rawPayload = parseAgyJsonPayload(stdout);
   const payload = asRecord(rawPayload);
-  const statusText = `${pickStr(payload.status) ?? ''} ${pickStr(payload.error) ?? ''}`;
+  const commandRec = asRecord(payload.command);
+  const commandData = asRecord(commandRec.data);
+  const statusText = `${pickStr(payload.status) ?? ''} ${pickStr(payload.error, commandData.error) ?? ''}`;
 
   if (AUTH_ERROR_RE.test(stderr) || AUTH_ERROR_RE.test(stdout) || AUTH_ERROR_RE.test(statusText)) {
     return {
@@ -453,19 +503,30 @@ export function parseAgyUsagePayload(
     };
   }
 
+  const plan = pickStr(payload.plan_tier, commandData.plan_tier, commandData.tier);
+
+  if (exitCode !== 0 || signal) {
+    const rawDetail =
+      pickStr(payload.error, commandData.error, firstNonEmptyLine(stderr), firstNonEmptyLine(stdout))
+      ?? (signal ? `terminated by signal ${signal}` : `exit code ${exitCode ?? 'null'}`);
+    const exitInfo = signal ? `signal=${signal}` : `exitCode=${exitCode ?? 'null'}`;
+    const detail = sanitizeQuotaErrorMessage(rawDetail);
+    const message = detail.includes(exitInfo) || (signal && detail.includes(signal))
+      ? `agy usage --json 执行失败：${detail}`
+      : `agy usage --json 执行失败 (${exitInfo})：${detail}`;
+    return {
+      providerId: 'agy-cli',
+      kind: 'agy',
+      status: 'error',
+      message,
+      ...(plan ? { plan } : {}),
+      groups: [],
+      fetchedAt,
+      cached: false,
+    };
+  }
+
   if (!rawPayload) {
-    if (exitCode !== 0) {
-      const detail = firstNonEmptyLine(stderr) || firstNonEmptyLine(stdout) || `exit code ${exitCode}`;
-      return {
-        providerId: 'agy-cli',
-        kind: 'agy',
-        status: 'error',
-        message: `agy usage --json 执行失败：${detail}`,
-        groups: [],
-        fetchedAt,
-        cached: false,
-      };
-    }
     return {
       providerId: 'agy-cli',
       kind: 'agy',
@@ -477,11 +538,26 @@ export function parseAgyUsagePayload(
     };
   }
 
-  const commandData = asRecord(asRecord(payload.command).data);
-  const rawGroups = Array.isArray(commandData.groups)
-    ? commandData.groups
-    : Array.isArray(payload.groups)
-      ? payload.groups
+  const topStatus = pickStr(payload.status)?.toUpperCase();
+  if (topStatus && topStatus !== 'SUCCESS' && topStatus !== 'OK') {
+    const rawErrMsg = pickStr(payload.error, commandData.error, firstNonEmptyLine(stderr))
+      ?? `status=${topStatus}`;
+    return {
+      providerId: 'agy-cli',
+      kind: 'agy',
+      status: 'error',
+      message: `Antigravity 配额查询未成功：${sanitizeQuotaErrorMessage(rawErrMsg)}`,
+      ...(plan ? { plan } : {}),
+      groups: [],
+      fetchedAt,
+      cached: false,
+    };
+  }
+
+  const commandName = pickStr(commandRec.name);
+  const rawGroups: readonly unknown[] =
+    Array.isArray(commandData.groups) && (!commandName || commandName === 'usage')
+      ? commandData.groups
       : [];
 
   const groups: QuotaGroup[] = [];
@@ -539,23 +615,7 @@ export function parseAgyUsagePayload(
     }
   }
 
-  const plan = pickStr(payload.plan_tier, commandData.plan_tier, commandData.tier);
-  const topStatus = pickStr(payload.status)?.toUpperCase();
   if (groups.length === 0) {
-    if (exitCode !== 0 || (topStatus && topStatus !== 'SUCCESS' && topStatus !== 'OK')) {
-      const errMsg = pickStr(payload.error, commandData.error, firstNonEmptyLine(stderr))
-        ?? `status=${topStatus ?? 'UNKNOWN'}`;
-      return {
-        providerId: 'agy-cli',
-        kind: 'agy',
-        status: 'error',
-        message: `Antigravity 配额查询未成功：${errMsg}`,
-        ...(plan ? { plan } : {}),
-        groups: [],
-        fetchedAt,
-        cached: false,
-      };
-    }
     return {
       providerId: 'agy-cli',
       kind: 'agy',
@@ -694,21 +754,32 @@ export function parseClaudeRateLimitObservation(
   observation: ClaudeRateLimitObservation,
   nowMs = Date.now(),
 ): ProviderQuotaSnapshot {
+  const root = asRecord(observation);
+  const nested = asRecord(root.rate_limit_info);
+  const source = Object.keys(nested).length > 0 ? nested : root;
+
   const observedAt =
-    typeof observation.observedAt === 'number' && Number.isFinite(observation.observedAt) && observation.observedAt > 0
-      ? observation.observedAt
-      : nowMs;
+    pickValidTimestampMs(root.observedAt, nested.observedAt, root.observed_at, nested.observed_at)
+    ?? nowMs;
 
   const buckets: QuotaBucket[] = [];
 
-  const appendWindow = (win: ClaudeRateLimitWindowObservation, idx: number) => {
-    const percents = resolvePercentPair(win.utilization, win.usedPercent, win.remainingPercent);
+  const appendWindow = (rawWin: unknown, idx: number) => {
+    const win = asRecord(rawWin);
+    const percents = resolvePercentPair(
+      asFiniteNumber(win.utilization),
+      asFiniteNumber(win.usedPercent ?? win.used_percent),
+      asFiniteNumber(win.remainingPercent ?? win.remaining_percent),
+    );
     if (!percents) return;
-    const windowDurationMins = pickPositiveInt(win.windowDurationMins) ?? parseWindowDurationMins(win.window);
-    const window = pickStr(win.window) ?? formatMinutesAsWindow(windowDurationMins);
+    const rawWindow = pickStr(win.window);
+    const windowDurationMins =
+      pickPositiveInt(win.windowDurationMins, win.window_duration_mins)
+      ?? parseWindowDurationMins(rawWindow);
+    const window = rawWindow ?? formatMinutesAsWindow(windowDurationMins);
     const id = pickStr(win.id) ?? window ?? `window-${idx}`;
     const name = pickStr(win.name) ?? formatWindowTitle(window, windowDurationMins) ?? `Rate Limit ${idx + 1}`;
-    const resetParsed = parseResetTimestamp(win.resetsAt);
+    const resetParsed = parseResetTimestamp(win.resetsAt ?? win.resets_at);
     buckets.push({
       id,
       name,
@@ -720,19 +791,43 @@ export function parseClaudeRateLimitObservation(
     });
   };
 
-  if (Array.isArray(observation.unifiedWindows) && observation.unifiedWindows.length > 0) {
-    observation.unifiedWindows.forEach((win, idx) => appendWindow(win, idx));
+  const unifiedWindows = Array.isArray(source.unifiedWindows)
+    ? source.unifiedWindows
+    : Array.isArray(source.unified_windows)
+      ? source.unified_windows
+      : Array.isArray(root.unifiedWindows)
+        ? root.unifiedWindows
+        : Array.isArray(root.unified_windows)
+          ? root.unified_windows
+          : undefined;
+
+  if (unifiedWindows && unifiedWindows.length > 0) {
+    unifiedWindows.forEach((win, idx) => appendWindow(win, idx));
   } else {
+    const rateLimitType = pickStr(
+      source.rateLimitType,
+      source.rate_limit_type,
+      root.rateLimitType,
+      root.rate_limit_type,
+    );
     appendWindow(
       {
-        id: pickStr(observation.rateLimitType) ?? 'session',
-        name: formatClaudeRateLimitName(observation.rateLimitType),
-        window: pickStr(observation.rateLimitType),
-        windowDurationMins: observation.windowDurationMins,
-        utilization: observation.utilization,
-        usedPercent: observation.usedPercent,
-        remainingPercent: observation.remainingPercent,
-        resetsAt: observation.resetsAt,
+        id: rateLimitType ?? 'session',
+        name: formatClaudeRateLimitName(rateLimitType),
+        window: rateLimitType,
+        windowDurationMins:
+          source.windowDurationMins
+          ?? source.window_duration_mins
+          ?? root.windowDurationMins
+          ?? root.window_duration_mins,
+        utilization: source.utilization ?? root.utilization,
+        usedPercent: source.usedPercent ?? source.used_percent ?? root.usedPercent ?? root.used_percent,
+        remainingPercent:
+          source.remainingPercent
+          ?? source.remaining_percent
+          ?? root.remainingPercent
+          ?? root.remaining_percent,
+        resetsAt: source.resetsAt ?? source.resets_at ?? root.resetsAt ?? root.resets_at,
       },
       0,
     );
@@ -759,7 +854,7 @@ export function parseClaudeRateLimitObservation(
     providerId: 'claude-cli',
     kind: 'claude',
     status,
-    message: pickStr(observation.message) ?? defaultMsg,
+    message: pickStr(source.message, root.message) ?? defaultMsg,
     groups,
     fetchedAt: observedAt,
     cached: false,
@@ -908,23 +1003,67 @@ function formatClaudeRateLimitName(rateLimitType?: string): string | undefined {
   return rateLimitType.trim() || undefined;
 }
 
-function parseJsonLoose(stdout: string): unknown | null {
+export function sanitizeQuotaErrorMessage(
+  raw: string,
+  maxLength = MAX_ERROR_SUMMARY_LENGTH,
+): string {
+  const sanitized = raw
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [REDACTED]')
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)([^@\s/]+)@/gi, '$1[REDACTED]@')
+    .replace(
+      /\b(api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|token|secret|password|passwd)(\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s,&;'"}\]]+)/gi,
+      '$1$2[REDACTED]',
+    )
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,})\b/g, '[REDACTED]')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (sanitized.length <= maxLength) {
+    return sanitized;
+  }
+  return `${sanitized.slice(0, Math.max(1, maxLength - 1)).trimEnd()}…`;
+}
+
+function asFiniteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function pickValidTimestampMs(...values: unknown[]): number | undefined {
+  for (const value of values) {
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+function parseAgyJsonPayload(stdout: string): unknown | null {
   const trimmed = stdout.trim();
   if (!trimmed) return null;
   try {
     return JSON.parse(trimmed);
   } catch {
     const lines = trimmed.split(/\r?\n/).reverse();
+    let fallback: unknown | null = null;
     for (const line of lines) {
       const candidate = line.trim();
       if (!candidate.startsWith('{')) continue;
       try {
-        return JSON.parse(candidate);
+        const parsed = JSON.parse(candidate);
+        const rec = asRecord(parsed);
+        const cmd = asRecord(rec.command);
+        const data = asRecord(cmd.data);
+        if (Array.isArray(data.groups)) {
+          return parsed;
+        }
+        if (fallback === null) {
+          fallback = parsed;
+        }
       } catch {
         // continue scanning
       }
     }
-    return null;
+    return fallback;
   }
 }
 
