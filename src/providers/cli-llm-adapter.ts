@@ -438,6 +438,7 @@ export class CliProviderRegistry {
     const attachments = this.options.getAttachments?.();
     const turnContext: DriverTurnContext = {
       sessionManager: this.sessionManager,
+      logSession: (message) => this.options.log?.info?.(message),
       ...(attachments ? { attachments } : {}),
       ...(this.options.onClaudeRateLimit ? { onClaudeRateLimit: this.options.onClaudeRateLimit } : {}),
     };
