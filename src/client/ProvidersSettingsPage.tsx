@@ -11,6 +11,7 @@ import {
   StateDot,
   Switch,
   Tag,
+  injectStyle,
 } from '@dsh-plugin/dsh-ui-components';
 import {
   CLI_PROVIDER_CATALOG,
@@ -30,7 +31,6 @@ import {
   runSmokeTest,
   saveNexusConfig,
 } from './api.js';
-import { injectStyle } from './ui-bridge-shim.js';
 
 const PAGE_CSS = `
 .dsh-nexus-page {

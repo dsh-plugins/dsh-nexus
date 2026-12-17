@@ -1,5 +1,7 @@
 allowBuilds:
   esbuild: true
+minimumReleaseAgeExclude:
+  - '@dsh-plugin/dsh-ui-components@0.2.0'
 peerDependencyRules:
   ignoreMissing:
     - '@dsh-plugin/dsh-loader'
