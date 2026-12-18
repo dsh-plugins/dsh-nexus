@@ -112,10 +112,12 @@ async function runTurn(
 async function createNativeToolMockClaude(dir: string, logPath: string): Promise<string> {
   const scriptPath = join(dir, 'mock-claude-native-tools.mjs');
   const script = `#!/usr/bin/env node
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, existsSync, unlinkSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
 const logPath = ${JSON.stringify(logPath)};
+const disconnectTriggerPath = logPath + '.disconnect';
+const earlyResultTriggerPath = logPath + '.early-result';
 const pid = process.pid;
 const remoteSessionId = 'claude_p2_' + pid;
 let rpcSeq = 1;
@@ -144,24 +146,6 @@ function parseMcpBridge(argv) {
 
 const mcp = parseMcpBridge(process.argv.slice(2));
 const pendingPermissions = new Map();
-let activeAbortController = null;
-let onEarlyResultSignal = null;
-
-process.on('SIGUSR1', () => {
-  if (activeAbortController) {
-    log({ type: 'mcp_client_aborted', callId: 'toolu_drop_1' });
-    activeAbortController.abort();
-    activeAbortController = null;
-  }
-});
-
-process.on('SIGUSR2', () => {
-  if (onEarlyResultSignal) {
-    const fn = onEarlyResultSignal;
-    onEarlyResultSignal = null;
-    fn();
-  }
-});
 
 function askCanUseTool(toolName, toolUseId, input) {
   const requestId = 'perm_' + (reqSeq++);
@@ -379,11 +363,25 @@ rl.on('line', (line) => {
           },
         });
         const ac = new AbortController();
-        activeAbortController = ac;
+        const disconnectTimer = setInterval(() => {
+          if (existsSync(disconnectTriggerPath)) {
+            clearInterval(disconnectTimer);
+            try {
+              unlinkSync(disconnectTriggerPath);
+            } catch {
+              // ignore
+            }
+            log({ type: 'mcp_client_aborted', callId: 'toolu_drop_1' });
+            ac.abort();
+          }
+        }, 15);
+        disconnectTimer.unref?.();
         try {
           await callBridgeTool('read_alpha', 'toolu_drop_1', { key: 'slow' }, ac.signal);
         } catch {
           // Simulate Claude MCP timeout leaving process alive until next turn inspects it
+        } finally {
+          clearInterval(disconnectTimer);
         }
       })().catch(() => {});
       return;
@@ -416,16 +414,29 @@ rl.on('line', (line) => {
             ],
           },
         });
-        onEarlyResultSignal = () => {
-          send({
-            type: 'result',
-            subtype: 'error_during_execution',
-            is_error: true,
-            session_id: remoteSessionId,
-            errors: ['MCP tool execution timed out after 60s'],
-          });
-        };
-        await callBridgeTool('read_alpha', 'toolu_early_1', { key: 'early' });
+        const earlyTimer = setInterval(() => {
+          if (existsSync(earlyResultTriggerPath)) {
+            clearInterval(earlyTimer);
+            try {
+              unlinkSync(earlyResultTriggerPath);
+            } catch {
+              // ignore
+            }
+            send({
+              type: 'result',
+              subtype: 'error_during_execution',
+              is_error: true,
+              session_id: remoteSessionId,
+              errors: ['MCP tool execution timed out after 60s'],
+            });
+          }
+        }, 15);
+        earlyTimer.unref?.();
+        try {
+          await callBridgeTool('read_alpha', 'toolu_early_1', { key: 'early' });
+        } finally {
+          clearInterval(earlyTimer);
+        }
       })().catch(() => {});
       return;
     }
@@ -685,8 +696,13 @@ test('Claude deferred MCP fails explicitly without re-running tools on mid-suspe
       const eventsBeforeDrop = await readEventLog(logPath);
       const pid = eventsBeforeDrop.find((e) => e.type === 'spawn')!.pid;
       // Deterministically trigger MCP client HTTP abort while suspended
-      process.kill(pid, 'SIGUSR1');
-      await new Promise((r) => setTimeout(r, 120));
+      await writeFile(`${logPath}.disconnect`, '1', 'utf8');
+      for (let i = 0; i < 40; i++) {
+        const evs = await readEventLog(logPath);
+        if (evs.some((e) => e.type === 'mcp_client_aborted')) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      await new Promise((r) => setTimeout(r, 80));
 
       const a1: RequestMessage = { role: 'assistant', content: calls1 };
       const t1: RequestMessage = { role: 'tool', source: { callId: 'toolu_drop_1' }, content: 'LATE_RESULT' };
@@ -759,7 +775,15 @@ test('Claude deferred MCP fails explicitly without re-running tools on mid-suspe
 
       const eventsBeforeEarly = await readEventLog(logPath);
       const pid = eventsBeforeEarly.find((e) => e.type === 'spawn')!.pid;
-      process.kill(pid, 'SIGUSR2');
+      await writeFile(`${logPath}.early-result`, '1', 'utf8');
+      for (let i = 0; i < 50; i++) {
+        try {
+          await readFile(`${logPath}.early-result`, 'utf8');
+          await new Promise((r) => setTimeout(r, 20));
+        } catch {
+          break;
+        }
+      }
       await new Promise((r) => setTimeout(r, 120));
 
       const a1: RequestMessage = { role: 'assistant', content: calls1 };
