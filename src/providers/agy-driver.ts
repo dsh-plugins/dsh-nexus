@@ -323,6 +323,32 @@ export function extractAgyUsage(promptRes: Record<string, unknown>): TokenUsage 
   };
 }
 
+function mergeAgyUsage(prev: TokenUsage | undefined, next: TokenUsage | undefined): TokenUsage | undefined {
+  if (!prev) return next;
+  if (!next) return prev;
+  const sumOpt = (a: number | undefined, b: number | undefined): number | undefined =>
+    a === undefined && b === undefined ? undefined : (a ?? 0) + (b ?? 0);
+  const totalTokens = sumOpt(prev.totalTokens, next.totalTokens);
+  const cacheReadTokens = sumOpt(prev.cacheReadTokens, next.cacheReadTokens);
+  const cacheWriteTokens = sumOpt(prev.cacheWriteTokens, next.cacheWriteTokens);
+  const reasoningTokens = sumOpt(prev.reasoningTokens, next.reasoningTokens);
+  return {
+    inputTokens: prev.inputTokens + next.inputTokens,
+    outputTokens: prev.outputTokens + next.outputTokens,
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
+    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+    ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+  };
+}
+
+function buildAgyReasoningOnlyNudgePrompt(hasTools: boolean): AgyAcpPromptBlock[] {
+  const text = hasTools
+    ? 'Your previous response contained only internal reasoning and ended without outputting any visible reply or invoking any tool. Continue immediately in this same session: either call the next required tool(s) now or provide your complete visible answer to the user.'
+    : 'Your previous response contained only internal reasoning and ended without outputting any visible reply. Continue immediately in this same session and provide your complete visible answer to the user.';
+  return [{ type: 'text', text }];
+}
+
 export interface AgyUsageUpdateSnapshot {
   readonly used: number;
   readonly size?: number;
@@ -1295,18 +1321,32 @@ async function runTurnOnPersistentSession(
   let promptStopReason: string | undefined;
   let turnSettled = false;
 
+  const timeoutDeadline = Date.now() + timeoutMs;
+
   let resolveStopHit!: () => void;
   const stopHitRace = new Promise<void>((resolve) => {
     resolveStopHit = resolve;
   });
 
-  let resolvePromptDone!: (res: Record<string, unknown>) => void;
-  let rejectPromptDone!: (err: Error) => void;
-  const promptResultPromise = new Promise<Record<string, unknown>>((resolve, reject) => {
-    resolvePromptDone = resolve;
-    rejectPromptDone = reject;
-  });
-  promptResultPromise.catch(() => {});
+  let resolvePromptDone: ((res: Record<string, unknown>) => void) | undefined;
+  let rejectPromptDone: ((err: Error) => void) | undefined;
+  const nextPromptResult = (): Promise<Record<string, unknown>> => {
+    const promise = new Promise<Record<string, unknown>>((resolve, reject) => {
+      resolvePromptDone = (res) => {
+        resolvePromptDone = undefined;
+        rejectPromptDone = undefined;
+        resolve(res);
+      };
+      rejectPromptDone = (err) => {
+        resolvePromptDone = undefined;
+        rejectPromptDone = undefined;
+        reject(err);
+      };
+    });
+    promise.catch(() => {});
+    return promise;
+  };
+  let promptResultPromise = nextPromptResult();
 
   let rejectExitRace!: (err: Error) => void;
   const exitRace = new Promise<never>((_resolve, reject) => {
@@ -1348,12 +1388,12 @@ async function runTurnOnPersistentSession(
     },
     onPromptResolved: (result) => {
       if (!turnSettled) {
-        resolvePromptDone(result);
+        resolvePromptDone?.(result);
       }
     },
     onPromptRejected: (err) => {
       if (!turnSettled) {
-        rejectPromptDone(err);
+        rejectPromptDone?.(err);
       }
     },
     onProcessExit: (err) => {
@@ -1399,9 +1439,9 @@ async function runTurnOnPersistentSession(
       const inFlight = session.getInFlightPrompt();
       if (inFlight?.settled) {
         if (inFlight.error) {
-          rejectPromptDone(inFlight.error);
+          rejectPromptDone?.(inFlight.error);
         } else {
-          resolvePromptDone(inFlight.result ?? {});
+          resolvePromptDone?.(inFlight.result ?? {});
         }
       }
     } else {
@@ -1442,30 +1482,67 @@ async function runTurnOnPersistentSession(
       : new Promise<void>(() => {});
 
     const promptDoneRace = (async () => {
-      const promptRes = await promptResultPromise;
-      if (turnSettled) return;
-      turnSettled = true;
-      session.bridge?.cancelActiveBatch('Antigravity prompt completed');
-      session.clearInFlightPrompt();
+      let nudgeAttempt = 0;
+      let accumulatedUsage: TokenUsage | undefined;
+      while (true) {
+        const promptRes = await promptResultPromise;
+        if (turnSettled) return;
+        const resObj = asRecord(promptRes);
+        accumulatedUsage = mergeAgyUsage(accumulatedUsage, extractAgyUsage(resObj));
+        if (accumulatedUsage) {
+          emitter.setUsage(accumulatedUsage);
+        }
+        if (emitter.hasEnded) {
+          turnSettled = true;
+          session.bridge?.cancelActiveBatch('Antigravity prompt completed');
+          session.clearInFlightPrompt();
+          return;
+        }
+        const stopReason =
+          typeof resObj.stopReason === 'string' ? (resObj.stopReason as string) : 'end_turn';
+        promptStopReason = stopReason;
+        if (stopReason === 'cancelled' || options.signal?.aborted) {
+          turnSettled = true;
+          session.bridge?.cancelActiveBatch('Antigravity prompt cancelled');
+          session.clearInFlightPrompt();
+          aborted = true;
+          emitter.finishAborted('Antigravity turn cancelled');
+          return;
+        }
+        const flushed = stopFilter.flush();
+        if (flushed) emitter.pushTextDelta(flushed);
 
-      const usage = extractAgyUsage(asRecord(promptRes));
-      if (usage) {
-        emitter.setUsage(usage);
-      }
-      if (emitter.hasEnded) return;
-      const stopReason =
-        typeof asRecord(promptRes).stopReason === 'string'
-          ? (asRecord(promptRes).stopReason as string)
-          : 'end_turn';
-      promptStopReason = stopReason;
-      if (stopReason === 'cancelled' || options.signal?.aborted) {
-        aborted = true;
-        emitter.finishAborted('Antigravity turn cancelled');
+        const shouldNudge =
+          nudgeAttempt === 0
+          && stopReason === 'end_turn'
+          && !emitter.hasVisibleText
+          && !emitter.hasEmittedToolCalls
+          && emitter.hasEmittedReasoning
+          && !(session.bridge?.hasPendingCalls())
+          && session.isProcessAlive()
+          && !options.signal?.aborted;
+
+        if (shouldNudge) {
+          nudgeAttempt += 1;
+          session.clearInFlightPrompt();
+          promptResultPromise = nextPromptResult();
+          const remainingTimeoutMs = Math.max(1_000, timeoutDeadline - Date.now());
+          turnContext?.logSession?.(
+            `[dsh-nexus][agy] ${options.sessionId?.trim() || 'session'} completed reasoning-only stop; sending 1x same-session continuation nudge`,
+          );
+          session.startPrompt(
+            buildAgyReasoningOnlyNudgePrompt(Boolean(session.bridge)),
+            remainingTimeoutMs,
+          );
+          continue;
+        }
+
+        turnSettled = true;
+        session.bridge?.cancelActiveBatch('Antigravity prompt completed');
+        session.clearInFlightPrompt();
+        emitter.finishStop();
         return;
       }
-      const flushed = stopFilter.flush();
-      if (flushed) emitter.pushTextDelta(flushed);
-      emitter.finishStop();
     })();
     promptDoneRace.catch(() => {});
 
@@ -1921,38 +1998,66 @@ async function runAgyEphemeralTurn(
         })
       : new Promise<void>(() => {});
 
+    const timeoutDeadline = Date.now() + timeoutMs;
     promptStarted = true;
-    const promptPromise = rpc.request(
-      'session/prompt',
-      {
-        sessionId,
-        prompt: promptBlocks,
-      },
-      timeoutMs,
-    );
-    promptPromise.catch(() => {});
-
     await Promise.race([
       (async () => {
-        const promptRes = await promptPromise;
-        const usage = extractAgyUsage(asRecord(promptRes));
-        if (usage) {
-          emitter.setUsage(usage);
-        }
-        if (emitter.hasEnded) return;
-        if (bridge?.hasCapturedCalls()) {
-          emitter.emitToolCalls(bridge.getCapturedCalls());
-          emitter.finishToolCalls();
+        let nudgeAttempt = 0;
+        let accumulatedUsage: TokenUsage | undefined;
+        let activeBlocks = promptBlocks;
+        while (true) {
+          const remainingTimeoutMs = Math.max(1_000, timeoutDeadline - Date.now());
+          const promptPromise = rpc.request(
+            'session/prompt',
+            {
+              sessionId,
+              prompt: activeBlocks,
+            },
+            remainingTimeoutMs,
+          );
+          promptPromise.catch(() => {});
+
+          const promptRes = await promptPromise;
+          const resObj = asRecord(promptRes);
+          accumulatedUsage = mergeAgyUsage(accumulatedUsage, extractAgyUsage(resObj));
+          if (accumulatedUsage) {
+            emitter.setUsage(accumulatedUsage);
+          }
+          if (emitter.hasEnded) return;
+          if (bridge?.hasCapturedCalls()) {
+            emitter.emitToolCalls(bridge.getCapturedCalls());
+            emitter.finishToolCalls();
+            return;
+          }
+          const stopReason = typeof resObj.stopReason === 'string' ? (resObj.stopReason as string) : 'end_turn';
+          if (stopReason === 'cancelled' || options.signal?.aborted) {
+            emitter.finishAborted('Antigravity turn cancelled');
+            return;
+          }
+          const flushed = stopFilter.flush();
+          if (flushed) emitter.pushTextDelta(flushed);
+
+          const shouldNudge =
+            nudgeAttempt === 0
+            && stopReason === 'end_turn'
+            && !emitter.hasVisibleText
+            && !emitter.hasEmittedToolCalls
+            && emitter.hasEmittedReasoning
+            && !closing
+            && !options.signal?.aborted;
+
+          if (shouldNudge) {
+            nudgeAttempt += 1;
+            turnContext?.logSession?.(
+              `[dsh-nexus][agy] ephemeral session ${sessionId} completed reasoning-only stop; sending 1x same-session continuation nudge`,
+            );
+            activeBlocks = buildAgyReasoningOnlyNudgePrompt(Boolean(bridge));
+            continue;
+          }
+
+          emitter.finishStop();
           return;
         }
-        const stopReason = typeof asRecord(promptRes).stopReason === 'string' ? (asRecord(promptRes).stopReason as string) : 'end_turn';
-        if (stopReason === 'cancelled' || options.signal?.aborted) {
-          emitter.finishAborted('Antigravity turn cancelled');
-          return;
-        }
-        const flushed = stopFilter.flush();
-        if (flushed) emitter.pushTextDelta(flushed);
-        emitter.finishStop();
       })(),
       bridgeRace,
       stopHitRace,
