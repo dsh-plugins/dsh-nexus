@@ -269,7 +269,7 @@ test('executeCodexAccountQuery skips account/rateLimits/read for apiKey accounts
     const fakeScript = join(dir, 'fake-codex.mjs');
     await writeFile(
       fakeScript,
-      `
+      `#!/usr/bin/env node
 import { createInterface } from 'node:readline';
 const mode = process.env.FAKE_CODEX_AUTH_MODE || 'apiKey';
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -303,18 +303,11 @@ rl.on('line', (line) => {
   }
 });
 `.trimStart(),
-      'utf8',
-    );
-
-    const runnerWrapper = join(dir, 'fake-codex-bin.sh');
-    await writeFile(
-      runnerWrapper,
-      `#!/usr/bin/env sh\nexec "${process.execPath}" "${fakeScript}" "$@"\n`,
-      { mode: 0o755 },
+      { encoding: 'utf8', mode: 0o755 },
     );
 
     const apiKeyQuery = await executeCodexAccountQuery(
-      runnerWrapper,
+      fakeScript,
       { ...process.env, FAKE_CODEX_AUTH_MODE: 'apiKey' },
       5_000,
     );
@@ -323,7 +316,7 @@ rl.on('line', (line) => {
     assert.equal(apiKeySnap.status, 'unsupported');
 
     const chatgptQuery = await executeCodexAccountQuery(
-      runnerWrapper,
+      fakeScript,
       { ...process.env, FAKE_CODEX_AUTH_MODE: 'chatgpt' },
       5_000,
     );
@@ -340,17 +333,29 @@ rl.on('line', (line) => {
 test('executeAgyUsageCli injects BROWSER=/usr/bin/false and collects JSON output cleanly', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'nexus-test-agy-quota-'));
   try {
-    const fakeAgy = join(dir, 'fake-agy.sh');
+    const fakeAgy = join(dir, 'fake-agy.mjs');
     await writeFile(
       fakeAgy,
-      `#!/usr/bin/env sh
-if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then
-  printf '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Test","buckets":[{"id":"b1","name":"Window","window":"daily","remaining_fraction":0.6}]}]}},"browser":"%s"}\\n' "$BROWSER"
-  exit 0
-fi
-exit 1
-`,
-      { mode: 0o755 },
+      `#!/usr/bin/env node
+if (process.argv[2] === 'usage' && process.argv[3] === '--json') {
+  process.stdout.write(JSON.stringify({
+    status: 'SUCCESS',
+    command: {
+      name: 'usage',
+      data: {
+        groups: [{
+          name: 'Test',
+          buckets: [{ id: 'b1', name: 'Window', window: 'daily', remaining_fraction: 0.6 }],
+        }],
+      },
+    },
+    browser: process.env.BROWSER ?? '',
+  }) + '\\n');
+  process.exit(0);
+}
+process.exit(1);
+`.trimStart(),
+      { encoding: 'utf8', mode: 0o755 },
     );
 
     const res = await executeAgyUsageCli(fakeAgy, { ...process.env, BROWSER: '/usr/bin/open' }, 5_000);
