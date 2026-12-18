@@ -641,13 +641,13 @@ test('parseAgyUsagePayload rejects non-zero exit code, signal termination, non-u
 test('executeAgyUsageCli destroys stdio pipes cleanly on timeout without hanging', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'nexus-test-agy-timeout-'));
   try {
-    const slowAgy = join(dir, 'slow-agy.sh');
+    const slowAgy = join(dir, 'slow-agy.mjs');
     await writeFile(
       slowAgy,
-      `#!/usr/bin/env sh
-sleep 5
+      `#!/usr/bin/env node
+setTimeout(() => {}, 5000);
 `,
-      { mode: 0o755 },
+      { encoding: 'utf8', mode: 0o755 },
     );
 
     const start = Date.now();
