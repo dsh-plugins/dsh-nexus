@@ -10,6 +10,9 @@
 
 ## 核心特性
 
+- **agy 实时上下文占用（需配套 DSH 仪表）**
+  常驻与临时请求按 ACP `usage_update` 推送绝对占用。仅作显示的 `usage` 块标记 `contextOnly: true`；最终计费块保留原始用量，并附带最近的 `contextOccupancy`。更新频率取决于 agy，不按文字增量猜测。
+
 - **原生 DSH 模型路由（`ctx.llm.registerAdapter`）**
   分别以 `codex-cli`（**Codex CLI**）、`claude-cli`（**Claude Code CLI**）、`agy-cli`（**Antigravity CLI**）注册为原生 Provider，实时同步至 DSH 模型目录。
 - **自动拉取模型列表与推理强度**
@@ -45,6 +48,16 @@
 配置文件使用原子写入保存于 `$DSH_HOME/dsh-nexus-providers.json`（默认 `~/.dsh/dsh-nexus-providers.json`）。
 
 ---
+
+## AGY 分叉与标题模型
+
+支持 ACP session/fork 时，Nexus 在前两个可确认的续聊边界各保存一个副本，此后每八次保存一次。编辑历史时，在同一 DSH 会话、模型、推理档位、系统提示和工具配置下查找最长匹配前缀。从副本分叉后重新连接本轮工具桥，只发送余下消息。含附件的前缀跳过此优化。分叉初始化失败时，完整请求仍使用所选模型。
+
+索引只在进程内保存，24 小时过期，每个匹配范围最多 8 条，每个管理器最多保存 64 个副本。重启会失去索引，副本可能仍在 AGY 磁盘上。Nexus 不自动删除原生会话。实际缓存读取以 AGY 返回的 cacheReadTokens 为准。
+
+宿主 info 日志中的 agy.turn 记录模型、会话摘要标识、复用方式、匹配消息数和可用的最终用量。辅助调用使用独立会话。日志不含正文和工具参数。
+
+DSH 默认用主对话模型生成标题。要单独指定标题模型，将 [示例配置](examples/title-model.cordis.patch.yml) 合并到 Web 配置的 cordis.patch.yml。已有 session-title-llm 时只更新该项的 config.provider 和 config.model。首条用户消息会发给该服务。删除这两个字段即可恢复跟随主模型。
 
 ## 开发与校验
 
