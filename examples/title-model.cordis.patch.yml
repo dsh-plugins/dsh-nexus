@@ -1,5 +1,6 @@
-# Optional web profile override. Remove this entry to follow the chat model.
-- id: session-title-llm
+# Optional web profile override. Remove this entry to follow the shared auxiliary/primary model.
+- id: auxiliary-model-session-title
   config:
-    provider: deepseek-official
-    model: deepseek-flash
+    model:
+      provider: deepseek-official
+      model: deepseek-flash

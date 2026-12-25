@@ -57,7 +57,7 @@
 
 宿主 info 日志中的 agy.turn 记录模型、会话摘要标识、复用方式、匹配消息数和可用的最终用量。辅助调用使用独立会话。日志不含正文和工具参数。
 
-DSH 默认用主对话模型生成标题。要单独指定标题模型，将 [示例配置](examples/title-model.cordis.patch.yml) 合并到 Web 配置的 cordis.patch.yml。已有 session-title-llm 时只更新该项的 config.provider 和 config.model。首条用户消息会发给该服务。删除这两个字段即可恢复跟随主模型。
+DSH 默认跟随共享辅助模型或主对话模型生成标题。要单独指定标题模型，将 [示例配置](examples/title-model.cordis.patch.yml) 合并到 Web 配置的 `cordis.patch.yml`。已有 `auxiliary-model-session-title` 时只更新该项的 `config.model`（`provider` 与 `model`）。首条用户消息会发给该服务。删除该配置即可恢复默认行为。
 
 ## 开发与校验
 
