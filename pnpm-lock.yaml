@@ -13,8 +13,8 @@ importers:
         version: 3.25.76
     devDependencies:
       '@dsh-plugin/dsh-ui-components':
-        specifier: ^0.2.0
-        version: 0.2.0(@types/react@18.3.32)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)
+        specifier: 0.2.0-dev.49965390383
+        version: 0.2.0-dev.49965390383(@types/react@18.3.32)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)
       '@types/node':
         specifier: ^24.10.1
         version: 24.19.4
@@ -55,8 +55,8 @@ packages:
     resolution: {integrity: sha512-CvlZdpED5dsu21yK0DfpXksJWt1zeW09lY49hp7P9cA5Qedx/QkwEs1PfluSJjijH9i94oT9LmtgGWlPY8ISzw==}
     engines: {node: '>=6.9.0'}
 
-  '@dsh-plugin/dsh-ui-components@0.2.0':
-    resolution: {integrity: sha512-YIBaGrIyw7U3L3z0M7CG4s1JhfZyI5LRpaMUiPo5RBDb8qknSQ9+xNHZw94bIZkawklAf4aWCEqto2iMVK3NTg==}
+  '@dsh-plugin/dsh-ui-components@0.2.0-dev.49965390383':
+    resolution: {integrity: sha512-NAXkdwei/yxIBGqfPNuHQAPDpqkE+Xdgm0QII0dpbdXGGRHPdmathZYkRyOUG2xQKEnLsjhGJFObzN54txdu0A==}
     engines: {node: ^24.22.3 || >=26.13.1}
     peerDependencies:
       react: '>=18'
@@ -866,7 +866,7 @@ snapshots:
 
   '@babel/runtime@7.29.17': {}
 
-  '@dsh-plugin/dsh-ui-components@0.2.0(@types/react@18.3.32)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)':
+  '@dsh-plugin/dsh-ui-components@0.2.0-dev.49965390383(@types/react@18.3.32)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)':
     dependencies:
       '@arco-design/web-react': 2.66.19(@types/react@18.3.32)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)
       '@icon-park/react': 1.4.2(react-dom@18.3.1(react@18.3.1))(react@18.3.1)

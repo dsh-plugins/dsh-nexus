@@ -1,4 +1,4 @@
 allowBuilds:
   esbuild: true
 minimumReleaseAgeExclude:
-  - '@dsh-plugin/dsh-ui-components@0.2.0'
+  - '@dsh-plugin/dsh-ui-components@0.2.0-dev.49965390383'
