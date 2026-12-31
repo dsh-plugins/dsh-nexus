@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { chmodSync } from 'node:fs';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -23,10 +23,10 @@ async function createMockScript(dir: string, name: string, source: string): Prom
   return path;
 }
 
-async function waitFor<T>(check: () => T | undefined, timeoutMs = 5_000): Promise<T> {
+async function waitFor<T>(check: () => T | undefined | Promise<T | undefined>, timeoutMs = 5_000): Promise<T> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const val = check();
+    const val = await check();
     if (val !== undefined) {
       return val;
     }
@@ -392,7 +392,7 @@ function createFakeHostAndAgent(workspaceCwd: string) {
 
 test('AgyAcpRuntime runs native ACP loop in real cwd, forwards permission verbatim, hot-switches model, cancels cleanly, and wakes pending inbox', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'nexus-agy-rt-'));
-  const workspaceDir = await mkdtemp(join(tmpdir(), 'nexus-agy-ws-'));
+  const workspaceDir = await realpath(await mkdtemp(join(tmpdir(), 'nexus-agy-ws-')));
   const logFile = join(dir, 'events.jsonl');
   const broker = new AgyPermissionBroker();
   const registry = new CliProviderRegistry({
@@ -524,8 +524,28 @@ test('AgyAcpRuntime runs native ACP loop in real cwd, forwards permission verbat
     await assert.rejects(abortTurn);
     assert.equal(broker.getSnapshot('dsh-agent-1').permissions.length, 0);
 
-    const rawLog = await readFile(logFile, 'utf8');
-    const logs = rawLog.split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
+    const logs = await waitFor(async () => {
+      let rawLog: string;
+      try {
+        rawLog = await readFile(logFile, 'utf8');
+      } catch {
+        return undefined;
+      }
+      const parsed: Array<Record<string, unknown>> = [];
+      for (const line of rawLog.split(/\r?\n/)) {
+        if (!line.trim()) {
+          continue;
+        }
+        try {
+          parsed.push(JSON.parse(line) as Record<string, unknown>);
+        } catch {
+          return undefined;
+        }
+      }
+      const hasCancel = parsed.some((l) => l.event === 'session/cancel');
+      const hasAbortPermResp = parsed.some((l) => l.event === 'permission_response' && l.id === 'perm_abort');
+      return hasCancel && hasAbortPermResp ? parsed : undefined;
+    });
     const initLog = logs.find((l) => l.event === 'initialize');
     assert.equal(initLog?.hasHooksEnv, false);
     const newLogs = logs.filter((l) => l.event === 'session/new');
@@ -534,7 +554,8 @@ test('AgyAcpRuntime runs native ACP loop in real cwd, forwards permission verbat
     assert.deepEqual((newLogs[0]?.params as { mcpServers: unknown[] }).mcpServers, []);
     assert.ok(logs.some((l) => l.event === 'session/cancel'));
     const abortPermResp = logs.find((l) => l.event === 'permission_response' && l.id === 'perm_abort');
-    assert.deepEqual((abortPermResp?.result as { outcome: unknown }).outcome, { outcome: 'cancelled' });
+    assert.ok(abortPermResp);
+    assert.deepEqual((abortPermResp.result as { outcome: unknown }).outcome, { outcome: 'cancelled' });
   } finally {
     await runtime.dispose();
     broker.dispose();
