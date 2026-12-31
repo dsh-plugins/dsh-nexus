@@ -97,6 +97,7 @@ export interface CliProviderRegistryOptions {
   sessionManagerOptions?: CliSessionManagerOptions;
   getAttachments?: () => AttachmentStoreLike | undefined;
   onClaudeRateLimit?: (event: Record<string, unknown>) => void;
+  onConfigUpdated?: (nextConfig: NexusProvidersConfig, prevConfig: NexusProvidersConfig) => void;
   log?: { info?(msg: string): void; warn(msg: string): void; error(msg: string, err?: unknown): void };
 }
 
@@ -424,6 +425,7 @@ export class CliProviderRegistry {
       }
       await Promise.all(refreshTargets.map((kind) => this.ensureProbed(kind, true)));
     }
+    this.options.onConfigUpdated?.(nextConfig, prevConfig);
     this.syncRegistration();
     return this.getStatus();
   }

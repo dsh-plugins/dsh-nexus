@@ -1,4 +1,6 @@
 import type {
+  AgyPendingPermissionRequest,
+  AgyPermissionResolution,
   CliProviderId,
   NexusProvidersConfig,
   NexusQuotaResponse,
@@ -81,4 +83,19 @@ export function fetchNexusQuota(options?: {
   }
   const qs = params.toString();
   return requestJson<NexusQuotaResponse>(`/quota${qs ? `?${qs}` : ''}`, { method: 'GET' });
+}
+
+export function fetchAgyPermissions(sessionId?: string): Promise<{ permissions: AgyPendingPermissionRequest[] }> {
+  const qs = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : '';
+  return requestJson<{ permissions: AgyPendingPermissionRequest[] }>(`/agy/permissions${qs}`, { method: 'GET' });
+}
+
+export function respondAgyPermission(
+  requestId: string,
+  body: AgyPermissionResolution,
+): Promise<{ ok: true }> {
+  return requestJson<{ ok: true }>(`/agy/permissions/${encodeURIComponent(requestId)}/respond`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
 }

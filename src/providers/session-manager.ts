@@ -1,5 +1,4 @@
 import type { CliKind } from '../shared/types.js';
-import { AgyPrefixIndex } from './agy-prefix.js';
 import { createLlmFailureError, type GenerateOptions, type RequestMessage } from './dsh-llm-types.js';
 import {
   computeMessageFingerprints,
@@ -326,7 +325,6 @@ interface FailedToolBatchRecord {
 }
 
 export class CliSessionManager {
-  readonly agyPrefixes = new AgyPrefixIndex();
   private readonly maxSessions: number;
   private readonly idleTtlMs: number;
   private readonly awaitingToolIdleTtlMs: number;
@@ -567,7 +565,6 @@ export class CliSessionManager {
   }
 
   async invalidateByKind(kind: CliKind): Promise<void> {
-    if (kind === 'agy') this.agyPrefixes.clear();
     const victims: ManagedCliSession[] = [];
     for (const [key, entry] of this.entries.entries()) {
       if (entry.session.kind === kind) {
@@ -586,7 +583,6 @@ export class CliSessionManager {
   }
 
   async invalidateSession(providerId: string, sessionId: string): Promise<void> {
-    if (providerId === 'agy-cli') this.agyPrefixes.clear();
     const key = CliSessionManager.makeSessionKey(providerId, sessionId);
     const entry = this.entries.get(key);
     if (!entry) return;
@@ -642,7 +638,6 @@ export class CliSessionManager {
       this.sweepTimer = undefined;
     }
     this.failedToolBatches.clear();
-    this.agyPrefixes.clear();
     const all = [...this.entries.values()].map((entry) => entry.session);
     this.entries.clear();
     await Promise.all(all.map((session) => safeDispose(session)));

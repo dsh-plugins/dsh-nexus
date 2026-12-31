@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "CLI 模型源 (Codex / Claude Code / Antigravity)",
-    "description": "将本地安装的 Codex、Claude Code 与 Antigravity CLI 注册为 DSH 原生模型提供方，直接出现在对话框「模型选择」中并支持实时推理强度、标准模式、PTC 模式及全量 DSH 工具。"
+    "description": "将本地安装的 Codex、Claude Code 与 Antigravity CLI 注册为 DSH 模型提供方；Antigravity 由 agy acp 主导执行循环，DSH 渲染流式输出并原样转发权限审批。"
   },
   "ui": {
     "sectionTitle": "CLI 模型源",

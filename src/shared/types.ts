@@ -272,3 +272,5 @@ export interface ClaudeRateLimitObservation extends ClaudeRateLimitInfoPayload {
   session_id?: string;
   rate_limit_info?: ClaudeRateLimitInfoPayload;
 }
+
+export * from './agy-acp-types.js';

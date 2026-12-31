@@ -1,9 +1,17 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { AgyPermissionBroker } from '../providers/agy-permission-broker.js';
 import type { CliProviderRegistry } from '../providers/cli-llm-adapter.js';
-import { SmokeTestRequestSchema, getCatalogEntryByProviderId } from '../shared/types.js';
+import {
+  AgyPermissionRespondBodySchema,
+  SmokeTestRequestSchema,
+  getCatalogEntryByProviderId,
+  type AgySseEvent,
+} from '../shared/types.js';
 
 export const API_PREFIX = '/api/dsh-nexus';
 const MAX_BODY_BYTES = 1024 * 1024;
+const SSE_KEEPALIVE_MS = 25_000;
+const AGY_PERMISSION_RESPOND_RE = /^\/agy\/permissions\/([^/]+)\/respond$/;
 
 export interface WebServerLike {
   register(route: {
@@ -14,7 +22,7 @@ export interface WebServerLike {
   }): () => void;
 }
 
-export function createNexusHttpHandler(registry: CliProviderRegistry) {
+export function createNexusHttpHandler(registry: CliProviderRegistry, agyBroker?: AgyPermissionBroker) {
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     let subPath = url.pathname;
@@ -56,7 +64,9 @@ export function createNexusHttpHandler(registry: CliProviderRegistry) {
 
     if (subPath === '/config' && method === 'PUT') {
       const body = await readJsonBody(req, res);
-      if (body === undefined) return;
+      if (body === undefined) {
+        return;
+      }
       try {
         const status = await registry.updateConfig(body);
         sendJson(res, 200, status);
@@ -70,7 +80,9 @@ export function createNexusHttpHandler(registry: CliProviderRegistry) {
 
     if (subPath === '/refresh' && method === 'POST') {
       const raw = await readOptionalJsonBody(req, res);
-      if (raw === INVALID_JSON_BODY) return;
+      if (raw === INVALID_JSON_BODY) {
+        return;
+      }
       const requestedProvider =
         raw && typeof raw === 'object' && !Array.isArray(raw) && typeof (raw as Record<string, unknown>).providerId === 'string'
           ? (raw as Record<string, unknown>).providerId as string
@@ -86,7 +98,9 @@ export function createNexusHttpHandler(registry: CliProviderRegistry) {
 
     if (subPath === '/test' && method === 'POST') {
       const body = await readJsonBody(req, res);
-      if (body === undefined) return;
+      if (body === undefined) {
+        return;
+      }
       const parsed = SmokeTestRequestSchema.safeParse(body);
       if (!parsed.success) {
         sendJson(res, 400, { error: parsed.error.issues.map((i) => i.message).join('; ') || 'Invalid smoke test request' });
@@ -97,17 +111,128 @@ export function createNexusHttpHandler(registry: CliProviderRegistry) {
       return;
     }
 
+    if (subPath === '/agy/events' && method === 'GET') {
+      if (!agyBroker) {
+        sendJson(res, 503, { error: 'Antigravity ACP runtime is unavailable' });
+        return;
+      }
+      const sessionIdParam = url.searchParams.get('sessionId')?.trim() || undefined;
+      handleAgySseStream(req, res, agyBroker, sessionIdParam);
+      return;
+    }
+
+    if (subPath === '/agy/permissions' && method === 'GET') {
+      if (!agyBroker) {
+        sendJson(res, 503, { error: 'Antigravity ACP runtime is unavailable' });
+        return;
+      }
+      const sessionIdParam = url.searchParams.get('sessionId')?.trim() || undefined;
+      sendJson(res, 200, { permissions: agyBroker.getSnapshot(sessionIdParam).permissions });
+      return;
+    }
+
+    const respondMatch = AGY_PERMISSION_RESPOND_RE.exec(subPath);
+    if (respondMatch && method === 'POST') {
+      if (!agyBroker) {
+        sendJson(res, 503, { error: 'Antigravity ACP runtime is unavailable' });
+        return;
+      }
+      let requestId: string;
+      try {
+        requestId = decodeURIComponent(respondMatch[1]!);
+      } catch {
+        sendJson(res, 400, { error: 'Invalid requestId encoding' });
+        return;
+      }
+      const body = await readJsonBody(req, res);
+      if (body === undefined) {
+        return;
+      }
+      const parsed = AgyPermissionRespondBodySchema.safeParse(body);
+      if (!parsed.success) {
+        const message = parsed.error.issues.map((i) => i.message).join('; ') || 'Invalid permission response';
+        sendJson(res, 400, { error: message });
+        return;
+      }
+      const result = agyBroker.respond(requestId, parsed.data);
+      if (!result.ok) {
+        sendJson(res, result.status, { error: result.error });
+        return;
+      }
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
     sendJson(res, 404, { error: `Not found: ${method} ${subPath}` });
   };
 }
 
-export function registerNexusHttpApi(webServer: WebServerLike, registry: CliProviderRegistry): () => void {
+export function registerNexusHttpApi(
+  webServer: WebServerLike,
+  registry: CliProviderRegistry,
+  agyBroker?: AgyPermissionBroker,
+): () => void {
   return webServer.register({
     kind: 'prefix',
     path: API_PREFIX,
     auth: 'required',
-    handler: createNexusHttpHandler(registry),
+    handler: createNexusHttpHandler(registry, agyBroker),
   });
+}
+
+function handleAgySseStream(
+  req: IncomingMessage,
+  res: ServerResponse,
+  broker: AgyPermissionBroker,
+  sessionId?: string,
+): void {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+  res.flushHeaders?.();
+
+  const writeEvent = (event: AgySseEvent) => {
+    if (res.writableEnded || res.destroyed) {
+      return;
+    }
+    res.write(`event: ${event.type}\ndata: ${JSON.stringify(event.data)}\n\n`);
+  };
+
+  writeEvent({ type: 'snapshot', data: broker.getSnapshot(sessionId) });
+
+  const unsubscribe = broker.subscribe((event) => {
+    if (event.type === 'snapshot') {
+      writeEvent({ type: 'snapshot', data: broker.getSnapshot(sessionId) });
+      return;
+    }
+    if (sessionId && event.data.sessionId !== sessionId) {
+      return;
+    }
+    writeEvent(event);
+  });
+
+  const keepalive = setInterval(() => {
+    if (!res.writableEnded && !res.destroyed) {
+      res.write(': keepalive\n\n');
+    }
+  }, SSE_KEEPALIVE_MS);
+  keepalive.unref?.();
+
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) {
+      return;
+    }
+    cleaned = true;
+    clearInterval(keepalive);
+    unsubscribe();
+  };
+
+  req.on('close', cleanup);
+  res.on('close', cleanup);
 }
 
 const INVALID_JSON_BODY = Symbol('INVALID_JSON_BODY');
@@ -123,7 +248,9 @@ async function readOptionalJsonBody(
     sendJson(res, 413, { error: err instanceof Error ? err.message : String(err) });
     return INVALID_JSON_BODY;
   }
-  if (!raw.trim()) return undefined;
+  if (!raw.trim()) {
+    return undefined;
+  }
   try {
     return JSON.parse(raw);
   } catch {

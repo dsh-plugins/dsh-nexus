@@ -830,19 +830,29 @@ export function ProvidersSettingsPage(_props: ProvidersSettingsPageProps): React
                   </SettingsRow>
 
                   {kind === 'agy' ? (
-                    <SettingsRow
-                      label="额外环境变量 JSON（可选）"
-                      description="仅用于覆盖 agy 启动环境（必须是合法 JSON 字符串键值对对象）。"
-                      layout="stack"
-                    >
-                      <Input
-                        mono
-                        invalid={!parsedEnvCheck.ok}
-                        value={draft.providers.agy.envJson}
-                        placeholder='例如 {"HTTP_PROXY":"http://127.0.0.1:7890"}'
-                        onChange={(value) => updateProviderField('agy', { envJson: value })}
+                    <>
+                      <SettingsRow
+                        label="额外环境变量 JSON（可选）"
+                        description="仅用于覆盖 agy 启动环境（必须是合法 JSON 字符串键值对对象）。"
+                        layout="stack"
+                      >
+                        <Input
+                          mono
+                          invalid={!parsedEnvCheck.ok}
+                          value={draft.providers.agy.envJson}
+                          placeholder='例如 {"HTTP_PROXY":"http://127.0.0.1:7890"}'
+                          onChange={(value) => updateProviderField('agy', { envJson: value })}
+                        />
+                      </SettingsRow>
+                      <Alert
+                        type="info"
+                        content={
+                          'Antigravity 采用 ACP 原生执行循环：仍从对话框「模型选择」中选用，由 agy acp 主导工具执行，'
+                          + 'DSH 负责流式渲染并原样转发 session/request_permission 审批'
+                          + '（Codex / Claude Code 仍保持 DSH 工具桥接模式）。'
+                        }
                       />
-                    </SettingsRow>
+                    </>
                   ) : null}
 
                   {provider.error ? (

@@ -442,15 +442,13 @@ rl.on('line', (line) => {
   }
 });
 
-test('Antigravity ACP driver enriches per-model thought levels, generates strict PreToolUse hook, rejects native permissions, and bridges MCP calls', async () => {
+test('Antigravity ACP driver enriches per-model thought levels, runs without hooks or MCP bridge, cancels non-interactive permissions, and rejects invalid model switches', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'nexus-test-agy-'));
   try {
     const agyScript = await createMockScript(
       dir,
       'mock-agy.mjs',
       `
-import { execSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
 if (process.argv.includes('--version')) {
@@ -459,11 +457,11 @@ if (process.argv.includes('--version')) {
 }
 
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-let bridgeUrl = '';
-let bridgeToken = '';
 let activeModel = 'gemini-3-flash';
 let activeEffort = 'medium';
-let nativePermissionRejected = false;
+let permissionOutcome = '';
+let mcpCount = -1;
+const hasHookEnv = Boolean(process.env.AGY_HOOKS_FILE || process.env.DSH_NEXUS_HOOKS_CONFIG);
 
 function send(obj) {
   process.stdout.write(JSON.stringify(obj) + '\\n');
@@ -493,12 +491,14 @@ function buildConfigOptions(model) {
 }
 
 rl.on('line', async (line) => {
-  if (!line.trim()) return;
+  if (!line.trim()) {
+    return;
+  }
   const msg = JSON.parse(line);
 
   if (msg.id !== undefined && msg.method === undefined) {
-    if (msg.result?.outcome?.optionId === 'reject') {
-      nativePermissionRejected = true;
+    if (msg.id === 'perm_1') {
+      permissionOutcome = msg.result?.outcome?.outcome || '';
     }
     return;
   }
@@ -508,11 +508,7 @@ rl.on('line', async (line) => {
     return;
   }
   if (msg.method === 'session/new') {
-    const srv = (msg.params?.mcpServers || [])[0];
-    if (srv) {
-      bridgeUrl = srv.url;
-      bridgeToken = (srv.headers?.[0]?.value || '').replace(/^Bearer\\s+/i, '');
-    }
+    mcpCount = Array.isArray(msg.params?.mcpServers) ? msg.params.mcpServers.length : -1;
     send({
       jsonrpc: '2.0',
       id: msg.id,
@@ -524,6 +520,10 @@ rl.on('line', async (line) => {
     return;
   }
   if (msg.method === 'session/set_config_option') {
+    if (process.env.MOCK_REJECT_MODEL === '1' && msg.params?.configId === 'model') {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'rejected model' } });
+      return;
+    }
     if (msg.params?.configId === 'model') {
       activeModel = msg.params.value;
     } else if (msg.params?.configId === 'thought_level') {
@@ -533,24 +533,6 @@ rl.on('line', async (line) => {
     return;
   }
   if (msg.method === 'session/prompt') {
-    const promptText = msg.params?.prompt?.[0]?.text || '';
-    if (promptText.includes('[TRIGGER_BRIDGE_TOOL]')) {
-      const headers = { 'Content-Type': 'application/json', Authorization: 'Bearer ' + bridgeToken };
-      await fetch(bridgeUrl, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'run_code', arguments: { code: '1+2' } } }),
-      });
-      return;
-    }
-
-    // Verify PreToolUse hook blocks native tools
-    const hookCfg = JSON.parse(readFileSync(process.env.AGY_HOOKS_FILE, 'utf8'));
-    const hookCmd = hookCfg.hooks.PreToolUse[0].hooks[0].command;
-    const hookResRaw = execSync(hookCmd, { input: JSON.stringify({ tool_name: 'run_command', tool_input: { CommandLine: 'ls' } }), encoding: 'utf8' });
-    const hookRes = JSON.parse(hookResRaw);
-
-    // Also test permission rejection for non-bridge native call
     send({
       jsonrpc: '2.0',
       id: 'perm_1',
@@ -569,7 +551,9 @@ rl.on('line', async (line) => {
       params: {
         update: {
           sessionUpdate: 'agent_message_chunk',
-          content: { text: 'model=' + activeModel + ';effort=' + activeEffort + ';hook=' + hookRes.decision + ';permRejected=' + nativePermissionRejected },
+          content: {
+            text: 'model=' + activeModel + ';effort=' + activeEffort + ';hook=' + hasHookEnv + ';mcp=' + mcpCount + ';perm=' + permissionOutcome,
+          },
         },
       },
     });
@@ -579,7 +563,6 @@ rl.on('line', async (line) => {
 `,
     );
 
-    // Quick sanity check that mock-agy executes
     assert.match(execFileSync(process.execPath, [agyScript, '--version'], { encoding: 'utf8' }), /1\.7\.0-mock/);
 
     const probe = await probeAgyCli(agyScript, JSON.stringify({ AGY_TEST_FLAG: '1' }));
@@ -594,7 +577,7 @@ rl.on('line', async (line) => {
         provider: 'agy-cli',
         model: 'gemini-3-pro',
         reasoningEffort: 'high',
-        messages: [{ role: 'user', content: 'check hook & permission' }],
+        messages: [{ role: 'user', content: 'check compliant run' }],
       },
       agyScript,
       '',
@@ -606,28 +589,25 @@ rl.on('line', async (line) => {
       .filter((c) => c.type === 'text-delta')
       .map((c) => c.text)
       .join('');
-    assert.equal(text1, 'model=gemini-3-pro;effort=high;hook=block;permRejected=true');
+    assert.equal(text1, 'model=gemini-3-pro;effort=high;hook=false;mcp=0;perm=cancelled');
     assert.deepEqual(chunks1.find((c) => c.type === 'usage'), { type: 'usage', usage: { inputTokens: 20, outputTokens: 10 } });
     assert.deepEqual(chunks1.at(-1), { type: 'finish', reason: { kind: 'stop' } });
 
-    const ch2 = new StreamChunkChannel();
+    const chReject = new StreamChunkChannel();
     await runAgyStreamTurn(
       {
         provider: 'agy-cli',
-        model: 'gemini-3-flash',
-        messages: [{ role: 'user', content: '[TRIGGER_BRIDGE_TOOL]' }],
-        tools: [{ name: 'run_code', description: 'run', parameters: { type: 'object', properties: {} } }],
+        model: 'gemini-3-pro',
+        messages: [{ role: 'user', content: 'should fail model selection' }],
       },
       agyScript,
-      '',
+      JSON.stringify({ MOCK_REJECT_MODEL: '1' }),
       15_000,
-      ch2,
+      chReject,
     );
-    const chunks2 = await drainChannel(ch2);
-    const toolEnds = chunks2.filter((c) => c.type === 'block-end' && c.block.type === 'tool-call');
-    assert.equal(toolEnds.length, 1);
-    assert.equal((toolEnds[0] as { block: { name: string } }).block.name, 'run_code');
-    assert.deepEqual(chunks2.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } });
+    const rejectChunks = await drainChannel(chReject);
+    const rejectFinish = rejectChunks.at(-1);
+    assert.ok(rejectFinish?.type === 'finish' && rejectFinish.reason.kind === 'error');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

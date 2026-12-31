@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "CLI Providers (Codex / Claude Code / Antigravity)",
-    "description": "Register locally installed Codex, Claude Code, and Antigravity CLIs as native DSH LLM providers with live model and reasoning effort discovery, full compatibility with Standard & PTC modes, and zero external loader dependencies."
+    "description": "Register locally installed Codex, Claude Code, and Antigravity CLIs in DSH's model selector. Antigravity drives its own agy acp execution loop while DSH streams output and forwards permission requests verbatim."
   },
   "ui": {
     "sectionTitle": "CLI Providers",

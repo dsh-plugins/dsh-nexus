@@ -1,7 +1,7 @@
 {
   "name": "@dsh-plugin/dsh-nexus",
   "version": "0.1.1",
-  "description": "将本地安装的 Codex、Claude Code 与 Antigravity CLI 接入 DSH 原生模型选择与推理体系，兼容标准模式、PTC 模式与全部 DSH 工具。",
+  "description": "将本地安装的 Codex、Claude Code 与 Antigravity CLI 接入 DSH 模型选择器；Antigravity 由 agy acp 主导执行循环，DSH 渲染流式输出并原样转发权限审批。",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -69,7 +69,10 @@
       "inject": [
         "@deepseek-ai/dsh-client-ui-slots",
         "@deepseek-ai/dsh-client-locale",
-        "@deepseek-ai/dsh-client-ui-settings"
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-tool"
       ]
     }
   },
