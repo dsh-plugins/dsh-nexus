@@ -5,10 +5,7 @@
     "moduleResolution": "Bundler",
     "lib": ["ES2023", "DOM", "DOM.Iterable"],
     "jsx": "react-jsx",
-    "noEmit": true,
-    "paths": {
-      "@dsh-plugin/dsh-loader/client": ["./src/client/ui-bridge-shim.ts"]
-    }
+    "noEmit": true
   },
   "include": ["src/client/**/*.ts", "src/client/**/*.tsx", "src/shared/**/*.ts"],
   "exclude": []
